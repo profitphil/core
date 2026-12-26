@@ -59,6 +59,11 @@ constexpr uint32 QREWARDS_MAX_WEIGHT_BPS       = 1000000;        // cap weight a
 constexpr uint64 QREWARDS_MAX_LIST_WEIGHT      = 1000000000000ULL; // 1e12: per-recipient list weight cap
                                                                    // (keeps pot*weight well within uint128; ample for any pro-rata scheme)
 constexpr uint64 QREWARDS_DEFAULT_CREATE_FEE   = 5000000ULL;     // 5M QU to create a pool; protocol-owner tunable
+// Stale-pool lifecycle: a pool with no activity (deposit or payout) for QREWARDS_STALE_EPOCHS
+// epochs is flagged stale; if it stays inactive QREWARDS_DELETE_AFTER_STALE more epochs it is
+// deleted (tombstoned, active=0) and any remaining funds are refunded to its admin.
+constexpr uint16 QREWARDS_STALE_EPOCHS         = 8;
+constexpr uint16 QREWARDS_DELETE_AFTER_STALE   = 2;              // delete when idle >= 8+2 = 10 epochs
 constexpr uint64 QREWARDS_FEE_SHAREHOLDER_PCT  = 70;             // create fee split: 70% QREWARDS shareholders
 constexpr uint64 QREWARDS_FEE_QPAYHUB_PCT      = 15;             // 15% QPAYHUB dividends address (rest burned)
 constexpr uint64 QREWARDS_DIVIDEND_FEE_PCT     = 5;              // 5% fee skimmed from every dividend deposit
@@ -170,8 +175,9 @@ public:
         uint32 numNfts;           // registered QBAY NFT ids (holdings mode)
         uint32 listVersion;       // bumped by clearRecipients; only entries of the current version count
         uint32 listCount;         // live recipient-list entries for this pool (enforces QREWARDS_MAX_LIST_PER_POOL)
+        uint16 lastActivityEpoch; // epoch of the pool's last deposit or payout; drives stale/delete
         uint8  numCurrencies;
-        uint8  active;            // 1 = pool exists (slots run forever; no operating fee, no deactivation)
+        uint8  active;            // 1 = pool live; 0 = deleted (tombstoned after going stale)
         uint8  targetMode;        // 0 = by holdings (default), 1 = by explicit recipient list
         Array<DivCurrency, QREWARDS_MAX_DIV_CURRENCIES> currencies;
     };
@@ -680,6 +686,7 @@ protected:
                 }
             }
             locals.cur.pot = locals.frozen - locals.distributed; // carry rounding dust / failed sends
+            if (locals.distributed > 0) locals.meta.lastActivityEpoch = (uint16)qpi.epoch(); // payout = activity
             locals.meta.currencies.set(locals.k, locals.cur);
             state.mut().poolMeta.set(input.poolId, locals.meta);
         }
@@ -821,6 +828,7 @@ protected:
                 // deactivation refund mid-cycle sees only the UNPAID remainder, never the full
                 // frozen amount again. streamFrozenAmt stays the fixed payout numerator.
                 locals.cur.distributable -= locals.payout;
+                locals.meta.lastActivityEpoch = (uint16)qpi.epoch(); // streamed payout = activity
                 locals.meta.currencies.set(state.get().streamCurrencyCursor, locals.cur);
                 state.mut().poolMeta.set(state.get().streamPoolCursor, locals.meta);
             }
@@ -859,6 +867,7 @@ public:
         locals.meta.admin = qpi.invocator();
         locals.meta.label = input.label;
         locals.meta.active = 1;
+        locals.meta.lastActivityEpoch = (uint16)qpi.epoch(); // fresh pool starts its idle clock now
         // currency slot 0 = QU by default
         setMemory(locals.qu, 0);
         locals.qu.assetName = 0;
@@ -1339,6 +1348,7 @@ public:
         locals.cur.lifetime += locals.rev;
         locals.cur.pot += locals.rev;
         locals.meta.currencies.set(input.currencyIndex, locals.cur);
+        locals.meta.lastActivityEpoch = (uint16)qpi.epoch(); // deposit = activity, resets idle clock
         state.mut().poolMeta.set(input.poolId, locals.meta);
 
         output.returnCode = QREWARDS_SUCCESS;
@@ -1464,8 +1474,10 @@ public:
         uint64 lastTotalWeight;
         uint32 numAssets;
         uint32 numNfts;
+        uint32 inactiveEpochs;   // epochs since last activity (derived)
         uint8 numCurrencies;
-        uint8 active;
+        uint8 active;            // 0 = deleted (tombstoned after going stale)
+        uint8 stale;             // 1 = idle >= QREWARDS_STALE_EPOCHS (up for deletion)
         uint8 targetMode;
         Array<uint64, QREWARDS_MAX_DIV_CURRENCIES> currencyAssetName;
         Array<uint64, QREWARDS_MAX_DIV_CURRENCIES> currencyPot;
@@ -1486,6 +1498,8 @@ public:
         output.numCurrencies = locals.meta.numCurrencies;
         output.active = locals.meta.active;
         output.targetMode = locals.meta.targetMode;
+        output.inactiveEpochs = (uint32)qpi.epoch() - (uint32)locals.meta.lastActivityEpoch;
+        output.stale = (output.inactiveEpochs >= (uint32)QREWARDS_STALE_EPOCHS) ? 1 : 0;
         for (locals.k = 0; locals.k < locals.meta.numCurrencies; locals.k++)
         {
             locals.cur = locals.meta.currencies.get(locals.k);
@@ -1738,6 +1752,11 @@ public:
         DistributeDivFee_output ddfo;
         DistributePool_input dpi;
         DistributePool_output dpo;
+        PoolMeta meta;
+        uint32 idle;
+        uint32 k;
+        DivCurrency cur;
+        uint64 refundAmt;
     };
     END_EPOCH_WITH_LOCALS()
     {
@@ -1763,6 +1782,38 @@ public:
                 CALL(DistributePool, locals.dpi, locals.dpo);
             }
             state.mut().snapshot.reset();
+        }
+
+        // 3) Stale-pool sweep. A pool idle (no deposit or payout) for
+        //    QREWARDS_STALE_EPOCHS + QREWARDS_DELETE_AFTER_STALE epochs is deleted: its remaining
+        //    pot + distributable (per currency) is refunded to the admin and it is tombstoned
+        //    (active = 0). Earlier staleness (>= QREWARDS_STALE_EPOCHS) is derived in getPool and
+        //    has no on-chain effect until deletion. Runs after distribution so a pool that paid or
+        //    received funds this epoch is never wrongly swept.
+        for (locals.i = 0; locals.i < state.get().numPools; locals.i++)
+        {
+            locals.meta = state.get().poolMeta.get(locals.i);
+            if (!locals.meta.active) continue;
+            locals.idle = (uint32)qpi.epoch() - (uint32)locals.meta.lastActivityEpoch;
+            if (locals.idle < (uint32)(QREWARDS_STALE_EPOCHS + QREWARDS_DELETE_AFTER_STALE)) continue;
+            for (locals.k = 0; locals.k < locals.meta.numCurrencies; locals.k++)
+            {
+                locals.cur = locals.meta.currencies.get(locals.k);
+                locals.refundAmt = locals.cur.pot + locals.cur.distributable;
+                if (locals.refundAmt > 0)
+                {
+                    if (locals.cur.assetName == 0 && locals.cur.issuer == NULL_ID)
+                        qpi.transfer(locals.meta.admin, (sint64)locals.refundAmt);
+                    else
+                        qpi.transferShareOwnershipAndPossession(locals.cur.assetName, locals.cur.issuer,
+                            SELF, SELF, (sint64)locals.refundAmt, locals.meta.admin);
+                    locals.cur.pot = 0;
+                    locals.cur.distributable = 0;
+                    locals.meta.currencies.set(locals.k, locals.cur);
+                }
+            }
+            locals.meta.active = 0; // tombstone: pool deleted
+            state.mut().poolMeta.set(locals.i, locals.meta);
         }
 
         state.mut().fundingRoute.cleanupIfNeeded();
@@ -1814,9 +1865,18 @@ public:
         if (!state.get().fundingRoute.get(input.sourceId, locals.poolId)) return;
         if (locals.poolId >= state.get().numPools) return;
         locals.meta = state.get().poolMeta.get(locals.poolId);
-        if (!locals.meta.active || locals.meta.numCurrencies == 0) return;
+        if (locals.meta.numCurrencies == 0) return;
 
-        // Pools run forever and are never deactivated, so routed QU always accrues to the QU pot.
+        if (!locals.meta.active)
+        {
+            // Pool was deleted (stale). Forward late routed QU to a non-contract admin so it is not
+            // stranded. __transfer refuses a contract/NULL destination inside this callback, so a
+            // contract admin cannot be paid here; the sender should clear their funding route.
+            if (!isReservedId(locals.meta.admin))
+                qpi.transfer(locals.meta.admin, input.amount);
+            return;
+        }
+
         locals.cur = locals.meta.currencies.get(0); // slot 0 is always QU
         locals.rev = (uint64)input.amount;
         // 5% dividend fee -> pendingDivFeeQU (flushed 80/20 at END_EPOCH); 95% to the pot.
@@ -1829,6 +1889,7 @@ public:
         locals.cur.lifetime += locals.rev;
         locals.cur.pot += locals.rev;
         locals.meta.currencies.set(0, locals.cur);
+        locals.meta.lastActivityEpoch = (uint16)qpi.epoch(); // routed deposit = activity
         state.mut().poolMeta.set(locals.poolId, locals.meta);
     }
 

@@ -245,6 +245,17 @@ public:
         return output.weight;
     }
 
+    // Returns getPool's derived staleness view: active, stale, inactiveEpochs.
+    void getPoolStale(uint64 poolId, uint8& active, uint8& stale, uint32& inactiveEpochs)
+    {
+        QREWARDS::getPool_input input{ poolId };
+        QREWARDS::getPool_output output;
+        callFunction(QREWARDS_CONTRACT_INDEX, 1, input, output);
+        active = output.active;
+        stale = output.stale;
+        inactiveEpochs = output.inactiveEpochs;
+    }
+
     uint64 getPoolPot(uint64 poolId, uint32 k, uint64& lastTotalWeight)
     {
         QREWARDS::getPool_input input{ poolId };
@@ -875,4 +886,44 @@ TEST(ContractQRewards, ModeSwitchMidStreamNoDoublePay)
     EXPECT_EQ((getBalance(QR_ALICE) - a0) + (getBalance(QR_BOB) - b0), 9500LL);
     EXPECT_EQ(t.getState()->poolPot(pool, 0), 0u);
     EXPECT_EQ(t.getState()->poolDistributable(pool, 0), 0u);
+}
+
+// Stale-pool lifecycle: a pool with no activity (deposit or payout) for QREWARDS_STALE_EPOCHS
+// epochs is flagged stale; QREWARDS_DELETE_AFTER_STALE epochs later it is deleted (tombstoned)
+// and its remaining funds are refunded to the admin.
+TEST(ContractQRewards, StalePoolFlaggedThenDeletedAndRefunded)
+{
+    ContractTestingQRewards t;
+    increaseEnergy(QR_ADMIN, 10000000000ULL);
+    increaseEnergy(QR_FUND, 5000000000ULL);
+
+    uint64 pool = t.createPool(QR_ADMIN, 0, QREWARDS_DEFAULT_CREATE_FEE);
+    t.depositQU(QR_FUND, pool, 10000ULL); // pot 9500; deposit counts as activity this epoch
+    EXPECT_EQ(t.getState()->poolPot(pool, 0), 9500u);
+
+    uint8 active = 0, stale = 0; uint32 idle = 0;
+
+    // Advance to exactly QREWARDS_STALE_EPOCHS idle epochs (no deposits/payouts: no registered
+    // holders, so END_EPOCH distributes nothing and the pot carries).
+    for (int e = 0; e < QREWARDS_STALE_EPOCHS; e++) { system.epoch++; t.endEpoch(); }
+    t.getPoolStale(pool, active, stale, idle);
+    EXPECT_EQ(active, 1);                         // not deleted yet
+    EXPECT_EQ(stale, 1);                          // flagged stale (up for deletion)
+    EXPECT_EQ(idle, (uint32)QREWARDS_STALE_EPOCHS);
+    EXPECT_EQ(t.getState()->poolPot(pool, 0), 9500u); // funds still held
+
+    // QREWARDS_DELETE_AFTER_STALE more idle epochs -> deletion + refund of the 9500 pot to admin.
+    long long adminBefore = getBalance(QR_ADMIN);
+    for (int e = 0; e < QREWARDS_DELETE_AFTER_STALE; e++) { system.epoch++; t.endEpoch(); }
+    EXPECT_EQ(t.getState()->poolActive(pool), 0); // tombstoned (deleted)
+    EXPECT_EQ(getBalance(QR_ADMIN) - adminBefore, 9500LL); // remaining pot refunded
+    EXPECT_EQ(t.getState()->poolPot(pool, 0), 0u);
+
+    // A deposit activity in the epoch keeps the clock reset: fund a fresh pool, advance fewer than
+    // the stale threshold, and it stays un-stale.
+    uint64 pool2 = t.createPool(QR_ADMIN, 0, QREWARDS_DEFAULT_CREATE_FEE);
+    for (int e = 0; e < QREWARDS_STALE_EPOCHS - 1; e++) { system.epoch++; t.endEpoch(); }
+    t.getPoolStale(pool2, active, stale, idle);
+    EXPECT_EQ(stale, 0);
+    EXPECT_EQ(active, 1);
 }
