@@ -331,6 +331,9 @@ protected:
     PRIVATE_FUNCTION_WITH_LOCALS(ComputeEntitlement)
     {
         output.weight = 0;
+        // Contracts (and NULL_ID) are never paid dividends, so they carry no weight either -- this
+        // mirrors the exclusion in SnapshotPool so previewWeight agrees with what is distributed.
+        if (isReservedId(input.user)) return;
         setMemory(locals.proto, 0);
         locals.proto.poolId = input.poolId;
         locals.proto.wallet = input.user;
@@ -508,6 +511,7 @@ protected:
                 if (locals.rentry.poolId != input.poolId) continue;
                 if (locals.rentry.version != locals.meta.listVersion) continue;
                 if (locals.rentry.weight == 0) continue;
+                if (isReservedId(locals.rentry.wallet)) continue; // never pay a contract / NULL_ID
                 if (state.mut().snapshot.set(locals.rentry.wallet, locals.rentry.weight) != NULL_INDEX)
                     output.totalWeight = output.totalWeight + (uint128)locals.rentry.weight;
             }
@@ -526,7 +530,9 @@ protected:
             {
                 locals.held = locals.iter.numberOfPossessedShares();
                 locals.holder = locals.iter.possessor();
-                if (locals.held > 0 && locals.holder != SELF)
+                // Skip SELF and any contract / NULL_ID: paying a contract would run its
+                // POST_INCOMING_TRANSFER, which can abort the payer (and __transfer refuses it anyway).
+                if (locals.held > 0 && locals.holder != SELF && !isReservedId(locals.holder))
                 {
                     setMemory(locals.proto, 0);
                     locals.proto.poolId = input.poolId;
@@ -709,6 +715,7 @@ protected:
         uint64 payout;
         uint128 prod;
         uint128 pay128;
+        bit paid;
     };
     PRIVATE_PROCEDURE_WITH_LOCALS(StreamDistribute)
     {
@@ -754,6 +761,15 @@ protected:
 
             // PAYING
             locals.meta = state.get().poolMeta.get(state.get().streamPoolCursor);
+            // Abandon a pool that was deactivated (its frozen amount was refunded to the admin at
+            // END_EPOCH) or paused mid-cycle: continuing to pay from the stale streamFrozenAmt would
+            // double-spend. The unpaid remainder stays in `distributable` and carries.
+            if (!locals.meta.active || locals.meta.paused)
+            {
+                state.mut().streamPoolCursor = state.get().streamPoolCursor + 1;
+                state.mut().streamState = QREWARDS_STREAM_IDLE;
+                continue;
+            }
             if (state.get().streamCurrencyCursor >= locals.meta.numCurrencies
                 || (state.get().streamTotalWeightHi == 0 && state.get().streamTotalWeightLo == 0))
             {
@@ -795,16 +811,25 @@ protected:
             locals.pay128 = div<uint128>(locals.prod, uint128(state.get().streamTotalWeightHi, state.get().streamTotalWeightLo));
             locals.payout = locals.pay128.low;
             if (locals.payout == 0) continue;
+            locals.paid = 0;
             if (locals.cur.assetName == 0 && locals.cur.issuer == NULL_ID)
             {
-                if (qpi.transfer(locals.holder, (sint64)locals.payout) >= 0)
-                    state.mut().streamPaidSum = state.get().streamPaidSum + locals.payout;
+                if (qpi.transfer(locals.holder, (sint64)locals.payout) >= 0) locals.paid = 1;
             }
             else
             {
                 if (qpi.transferShareOwnershipAndPossession(locals.cur.assetName, locals.cur.issuer,
-                        SELF, SELF, (sint64)locals.payout, locals.holder) >= 0)
-                    state.mut().streamPaidSum = state.get().streamPaidSum + locals.payout;
+                        SELF, SELF, (sint64)locals.payout, locals.holder) >= 0) locals.paid = 1;
+            }
+            if (locals.paid)
+            {
+                state.mut().streamPaidSum = state.get().streamPaidSum + locals.payout;
+                // Keep `distributable` accurate after EVERY payout, so a mode switch or a
+                // deactivation refund mid-cycle sees only the UNPAID remainder, never the full
+                // frozen amount again. streamFrozenAmt stays the fixed payout numerator.
+                locals.cur.distributable -= locals.payout;
+                locals.meta.currencies.set(state.get().streamCurrencyCursor, locals.cur);
+                state.mut().poolMeta.set(state.get().streamPoolCursor, locals.meta);
             }
         }
     }
@@ -1429,6 +1454,24 @@ public:
     {
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         if (qpi.invocator() != state.get().platformOwner) { output.returnCode = QREWARDS_NOT_PLATFORM_OWNER; return; }
+        // If the mode actually changes while a streamed cycle is in flight, abort the cycle cleanly.
+        // The snapshot is scratch and the cursors (streamPayCursor/streamFrozenAmt/streamTotalWeight)
+        // only make sense against the snapshot that built them; a later cycle must re-snapshot from
+        // scratch rather than resume on a stale cursor (which could re-create already-paid funds).
+        // `distributable` is kept accurate after every payout, so the unpaid remainder simply carries.
+        if (((input.mode == QREWARDS_DIST_STREAMED) ? QREWARDS_DIST_STREAMED : QREWARDS_DIST_END_EPOCH)
+                != state.get().distributionMode
+            && state.get().cycleActive)
+        {
+            state.mut().cycleActive = 0;
+            state.mut().streamState = QREWARDS_STREAM_IDLE;
+            state.mut().streamCurrencyStarted = 0;
+            state.mut().streamPayCursor = NULL_INDEX;
+            state.mut().streamFrozenAmt = 0;
+            state.mut().streamPaidSum = 0;
+            state.mut().streamTotalWeightHi = 0;
+            state.mut().streamTotalWeightLo = 0;
+        }
         state.mut().distributionMode = (input.mode == QREWARDS_DIST_STREAMED) ? QREWARDS_DIST_STREAMED : QREWARDS_DIST_END_EPOCH;
         output.returnCode = QREWARDS_SUCCESS;
     }
@@ -1878,8 +1921,21 @@ public:
         if (!state.get().fundingRoute.get(input.sourceId, locals.poolId)) return;
         if (locals.poolId >= state.get().numPools) return;
         locals.meta = state.get().poolMeta.get(locals.poolId);
-        if (!locals.meta.active || locals.meta.paused || locals.meta.numCurrencies == 0) return;
+        if (locals.meta.numCurrencies == 0) return;
 
+        if (!locals.meta.active)
+        {
+            // Pool is deactivated and its pots were already refunded to the admin at deactivation.
+            // Forward this late routed QU to the admin too, so it is not stranded in the contract.
+            // __transfer refuses a contract/NULL destination inside this callback, so only a
+            // non-contract admin can receive it; otherwise it is left for the sender to reclaim by
+            // clearing their funding route (a contract admin cannot be paid from here).
+            if (!isReservedId(locals.meta.admin))
+                qpi.transfer(locals.meta.admin, input.amount);
+            return;
+        }
+        // Active pool (paused or not): accrue the routed QU to the QU pot. A paused pool simply
+        // accumulates it and distributes once its operating balance is topped up and it resumes.
         locals.cur = locals.meta.currencies.get(0); // slot 0 is always QU
         locals.rev = (uint64)input.amount;
         // 5% dividend fee -> pendingDivFeeQU (flushed 80/20 at END_EPOCH); 95% to the pot.

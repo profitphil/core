@@ -147,6 +147,7 @@
     <ClCompile Include="contract_qvault.cpp" />
     <ClCompile Include="contract_testex.cpp" />
     <ClCompile Include="contract_qbay.cpp" />
+    <ClCompile Include="contract_qrewards.cpp" />
     <ClCompile Include="contract_nostromo.cpp" />
     <ClCompile Include="contract_qraffle.cpp" />
     <ClCompile Include="contract_gqmprop.cpp" />
