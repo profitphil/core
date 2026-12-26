@@ -8,7 +8,7 @@ using namespace QPI;
 //
 // DISTRIBUTION MODEL (pure snapshot, qRWA-style):
 //   Dividends are NOT tracked as a persistent soulbound balance. Instead, each
-//   deposit (minus the 5% fee) accumulates into a per-currency POT for the pool.
+//   deposit (minus the 1% fee) accumulates into a per-currency POT for the pool.
 //   At END_EPOCH the contract reads LIVE holdings straight from the asset ledger,
 //   computes each holder's weight (per-asset points x concentration multiplier x
 //   price weight, exactly like previewWeight), and pays out the pot pro-rata by
@@ -66,9 +66,24 @@ constexpr uint16 QREWARDS_STALE_EPOCHS         = 8;
 constexpr uint16 QREWARDS_DELETE_AFTER_STALE   = 2;              // delete when idle >= 8+2 = 10 epochs
 constexpr uint64 QREWARDS_FEE_SHAREHOLDER_PCT  = 70;             // create fee split: 70% QREWARDS shareholders
 constexpr uint64 QREWARDS_FEE_QPAYHUB_PCT      = 15;             // 15% QPAYHUB dividends address (rest burned)
-constexpr uint64 QREWARDS_DIVIDEND_FEE_PCT     = 5;              // 5% fee skimmed from every dividend deposit
-constexpr uint64 QREWARDS_DIVFEE_QPAYHUB_PCT   = 80;            // of the 5% fee: 80% QPAYHUB (QU) / QPAY wallet (token)
-constexpr uint64 QREWARDS_DIVFEE_SHAREHOLDER_PCT = 20;          // of the 5% fee: 20% QREWARDS shareholders
+constexpr uint64 QREWARDS_DIVIDEND_FEE_PCT     = 1;              // 1% management fee skimmed from every dividend (matches QPool)
+constexpr uint64 QREWARDS_DIVFEE_QPAYHUB_PCT   = 80;            // TOKEN dividend fee only: 80% QPAY wallet / 20% shareholders
+constexpr uint64 QREWARDS_DIVFEE_SHAREHOLDER_PCT = 20;          // TOKEN dividend fee only (QU dividend fee uses the six-way split below)
+
+// Six-way split of the QU dividend-fee revenue (+ rounding/failed legs burned), in permille.
+// Mirrors QPool's revenue model: 300+100+200+180+100+100 = 980; the remaining 20 (2%) is burned.
+constexpr uint64 QREWARDS_REV_SHAREHOLDER_PERMILLE = 300;        // 30% QREWARDS shareholders (distributeDividends)
+constexpr uint64 QREWARDS_REV_DEV_PERMILLE         = 100;        // 10% dev wallet (plain transfer)
+constexpr uint64 QREWARDS_REV_QTREAT_PERMILLE      = 200;        // 20% QTREAT fund (QTREAT::DepositDividends)
+constexpr uint64 QREWARDS_REV_QPAYHUB_PERMILLE     = 180;        // 18% QPAYHUB (plain transfer to id(29))
+constexpr uint64 QREWARDS_REV_QDOGEBURN_PERMILLE   = 100;        // 10% buy & burn QDOGE on QSWAP (inline)
+constexpr uint64 QREWARDS_REV_QPAYBURN_PERMILLE    = 100;        // 10% buy & burn QPAY on QX (earmarked -> BuyAndBurnQpay)
+
+// Buy-&-burn asset identities (same tokens QPool uses).
+constexpr uint64 QREWARDS_QDOGE_ASSETNAME      = 297549120593ULL;  // "QDOGE"
+constexpr uint64 QREWARDS_QPAY_ASSETNAME       = 1497452625ULL;    // "QPAY"
+constexpr sint64 QREWARDS_QSWAP_SELL_FEE       = 100000;           // QSWAP_ADDITIONAL_FEE kept per swap
+constexpr sint64 QREWARDS_QPAY_MAX_PRICE       = 10000;            // max QU/share bid when buying QPAY on QX
 constexpr uint64 QREWARDS_MAX_EXCLUSIONS       = 65536;         // (poolId,address) exclusions, shared
 constexpr uint64 QREWARDS_CONTRACT_ASSET_NAME  = 19230739006837329ULL; // packed "QREWARD" (contract shares, issuer NULL_ID)
 
@@ -210,7 +225,7 @@ public:
         HashMap<id, uint64, QREWARDS_SNAPSHOT_CAP> snapshot;
         // Explicit recipient lists for list-mode pools: key = K12(poolId, wallet) -> RecipientEntry.
         HashMap<id, RecipientEntry, QREWARDS_MAX_RECIPIENTS> recipients;
-        uint64 pendingDivFeeQU; // QU dividend-fee skim, flushed 80/20 at END_EPOCH
+        uint64 pendingDivFeeQU; // QU dividend-fee skim, flushed via the six-way split at END_EPOCH
         Array<PoolMeta, QREWARDS_MAX_POOLS> poolMeta;
         Array<AssetRule, QREWARDS_REGISTRY_SIZE> registry;           // pool p asset i at p*MAX_ASSETS+i
         Array<NFTRule, QREWARDS_NFT_REGISTRY_SIZE> nftRegistry;      // pool p NFT i at p*MAX_NFT_PER_POOL+i
@@ -218,16 +233,20 @@ public:
         HashMap<id, uint64, QREWARDS_MAX_FUNDERS> fundingRoute;
         uint32 numPools;
         id platformOwner;
-        // Receives the 15% QPAYHUB share of CREATE/OPERATING fees AND the 80% QPAYHUB
-        // share of the 5% QU DIVIDEND fee. QPAYHUB (qubic/core PR #1015) is
+        // Receives the 15% QPAYHUB share of the CREATE fee (DistributeFee). QPAYHUB is
         // CONTRACT_INDEX 29, so set this to id(29, 0, 0, 0): a plain qpi.transfer there
-        // is auto-credited to QPAYHUB's feePool.
+        // is auto-credited to QPAYHUB's feePool. (The 18% QPAYHUB leg of the QU dividend
+        // revenue split transfers to id(29) directly.)
         id qpayhubAddress;
-        // Receives the QPAY share (80%) of the 5% TOKEN dividend fee (QPAYHUB's feePool
+        // Receives the QPAY share (80%) of the 1% TOKEN dividend fee (the QU six-way split
         // is QU-only, so token fees go here instead). Initialized to the QPAY token
         // dividends wallet; protocol-owner tunable.
         id qpayTokenDividendsAddress;
         uint64 createPoolFee;
+        // --- Six-way dividend-revenue split (matches QPool's revenue model) ---
+        id devAddress;          // receives the 10% dev leg of the QU dividend-revenue split
+        uint64 qpayBurnPot;     // QU earmarked for BuyAndBurnQpay (QX buy-&-burn of QPAY); not revenue
+        uint64 qdogeUnburned;   // QDOGE bought on QSWAP awaiting burn (retried each split / BuyAndBurnQpay)
 
         // --- Streamed distribution (dormant unless distributionMode == QREWARDS_DIST_STREAMED) ---
         uint8  distributionMode;     // 0 = END_EPOCH (default), 1 = streamed across END_TICKs
@@ -397,33 +416,241 @@ protected:
         }
     }
 
-    // Split a QU dividend fee: 20% to QREWARDS shareholders, 80% (+ rounding) to the
-    // QPAYHUB dividends account (auto-credited QU transfer). Burned if unset.
-    struct DistributeDivFee_input { uint64 amount; };
-    struct DistributeDivFee_output { };
-    struct DistributeDivFee_locals { uint64 shTotal; uint64 perShare; uint64 actualSh; uint64 toQpayhub; };
-    PRIVATE_PROCEDURE_WITH_LOCALS(DistributeDivFee)
+    // Six-way split of QU dividend-fee revenue (mirrors QPool's revenue model):
+    //   30% QREWARDS shareholders (distributeDividends)
+    //   10% dev wallet (plain transfer)
+    //   20% QTREAT fund (QTREAT::DepositDividends -- a plain transfer would not register)
+    //   18% QPAYHUB (plain transfer to id(29))
+    //   10% buy & burn QDOGE on QSWAP (inline, atomic)
+    //   10% buy & burn QPAY on QX (earmarked to qpayBurnPot -- QX is an order book, so the buy
+    //        is not atomic; it is executed by the separate BuyAndBurnQpay procedure)
+    //   remaining 2% + any rounding / failed-leg leftovers are burned.
+    // Every leg is guarded; a failed leg falls through to the burn, never lost or double-counted.
+    struct DistributeRevenue_input { uint64 amount; };
+    struct DistributeRevenue_output { };
+    struct DistributeRevenue_locals
+    {
+        uint64 shCut; uint64 devCut; uint64 qtreatCut; uint64 qpayhubCut; uint64 qdogeCut; uint64 qpayCut;
+        uint64 perShare; uint64 actualSh; uint64 distributed; uint64 burnCut; uint64 burnNow;
+        Asset qdogeAsset; sint64 qdHeldBefore; sint64 qdHeldAfter; uint64 qdBought; sint64 burnRem;
+        QTREAT::DepositDividends_input qtIn; QTREAT::DepositDividends_output qtOut;
+        QSWAP::QuoteExactQuInput_input qQuoteIn; QSWAP::QuoteExactQuInput_output qQuoteOut;
+        QSWAP::SwapExactQuForAsset_input qSwapIn; QSWAP::SwapExactQuForAsset_output qSwapOut;
+        QSWAP::TransferShareManagementRights_input qMgIn; QSWAP::TransferShareManagementRights_output qMgOut;
+    };
+    PRIVATE_PROCEDURE_WITH_LOCALS(DistributeRevenue)
     {
         if (input.amount == 0) return;
-        locals.shTotal = div(input.amount * QREWARDS_DIVFEE_SHAREHOLDER_PCT, 100ULL);
-        locals.perShare = div(locals.shTotal, (uint64)NUMBER_OF_COMPUTORS);
-        locals.actualSh = locals.perShare * (uint64)NUMBER_OF_COMPUTORS;
-        if (locals.perShare > 0)
+        locals.distributed = 0;
+        locals.shCut      = div(input.amount * QREWARDS_REV_SHAREHOLDER_PERMILLE, 1000ULL);
+        locals.devCut     = div(input.amount * QREWARDS_REV_DEV_PERMILLE, 1000ULL);
+        locals.qtreatCut  = div(input.amount * QREWARDS_REV_QTREAT_PERMILLE, 1000ULL);
+        locals.qpayhubCut = div(input.amount * QREWARDS_REV_QPAYHUB_PERMILLE, 1000ULL);
+        locals.qdogeCut   = div(input.amount * QREWARDS_REV_QDOGEBURN_PERMILLE, 1000ULL);
+        locals.qpayCut    = div(input.amount * QREWARDS_REV_QPAYBURN_PERMILLE, 1000ULL);
+
+        // 30%: QREWARDS shareholders, floor per share.
+        locals.perShare = div(locals.shCut, (uint64)NUMBER_OF_COMPUTORS);
+        if (locals.perShare > 0 && qpi.distributeDividends((sint64)locals.perShare))
         {
-            qpi.distributeDividends((sint64)locals.perShare);
+            locals.actualSh = locals.perShare * (uint64)NUMBER_OF_COMPUTORS;
+            locals.distributed += locals.actualSh;
         }
-        locals.toQpayhub = input.amount - locals.actualSh;
-        if (locals.toQpayhub > 0)
+
+        // 10%: dev wallet (plain transfer; skipped if unset/contract id).
+        if (locals.devCut > 0 && !isReservedId(state.get().devAddress)
+            && qpi.transfer(state.get().devAddress, (sint64)locals.devCut) >= 0)
         {
-            if (state.get().qpayhubAddress != NULL_ID)
+            locals.distributed += locals.devCut;
+        }
+
+        // 20%: QTREAT fund via DepositDividends (a plain transfer would not register).
+        if (locals.qtreatCut > 0 && qpi.isContractId(id(QTREAT_CONTRACT_INDEX, 0, 0, 0)))
+        {
+            INVOKE_OTHER_CONTRACT_PROCEDURE_E(QTREAT, DepositDividends,
+                locals.qtIn, locals.qtOut, (sint64)locals.qtreatCut, qtErr);
+            if (qtErr == NoCallError) locals.distributed += locals.qtreatCut;
+        }
+
+        // 18%: QPAYHUB, plain transfer to id(29).
+        if (locals.qpayhubCut > 0 && qpi.isContractId(id(QPAYHUB_CONTRACT_INDEX, 0, 0, 0))
+            && qpi.transfer(id(QPAYHUB_CONTRACT_INDEX, 0, 0, 0), (sint64)locals.qpayhubCut) >= 0)
+        {
+            locals.distributed += locals.qpayhubCut;
+        }
+
+        // 10%: buy & burn QDOGE on QSWAP, inline. QSWAP keeps QREWARDS_QSWAP_SELL_FEE of the QU
+        // sent, so a cut under 10x that fee (QSWAP would keep over 10% of it) is left to the burn.
+        locals.qdogeAsset.issuer = ID(
+            _Q, _D, _O, _G, _E, _E, _E, _S,
+            _K, _Y, _P, _A, _I, _C, _E, _C,
+            _H, _E, _A, _H, _O, _X, _P, _U,
+            _L, _E, _O, _A, _D, _T, _K, _G,
+            _E, _J, _H, _A, _V, _Y, _P, _F,
+            _K, _H, _L, _E, _W, _G, _X, _X,
+            _Z, _Q, _U, _G, _I, _G, _M, _B);
+        locals.qdogeAsset.assetName = QREWARDS_QDOGE_ASSETNAME;
+        if (locals.qdogeCut >= 10 * (uint64)QREWARDS_QSWAP_SELL_FEE
+            && qpi.isContractId(id(QSWAP_CONTRACT_INDEX, 0, 0, 0)))
+        {
+            // Quote first: a dead pool can't silently eat the cut.
+            locals.qQuoteIn.assetIssuer = locals.qdogeAsset.issuer;
+            locals.qQuoteIn.assetName = locals.qdogeAsset.assetName;
+            locals.qQuoteIn.quAmountIn = (sint64)(locals.qdogeCut - (uint64)QREWARDS_QSWAP_SELL_FEE);
+            CALL_OTHER_CONTRACT_FUNCTION_E(QSWAP, QuoteExactQuInput, locals.qQuoteIn, locals.qQuoteOut, qQErr);
+            if (qQErr == NoCallError && locals.qQuoteOut.assetAmountOut > 0)
             {
-                qpi.transfer(state.get().qpayhubAddress, (sint64)locals.toQpayhub);
-            }
-            else
-            {
-                qpi.burn((sint64)locals.toQpayhub);
+                locals.qdHeldBefore = qpi.numberOfShares(locals.qdogeAsset,
+                    AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
+                locals.qSwapIn.assetIssuer = locals.qdogeAsset.issuer;
+                locals.qSwapIn.assetName = locals.qdogeAsset.assetName;
+                // 5% slippage tolerance off the live quote.
+                locals.qSwapIn.assetAmountOutMin = (sint64)div((uint64)locals.qQuoteOut.assetAmountOut * 95ULL, 100ULL);
+                INVOKE_OTHER_CONTRACT_PROCEDURE_E(QSWAP, SwapExactQuForAsset,
+                    locals.qSwapIn, locals.qSwapOut, (sint64)locals.qdogeCut, qsErr);
+                if (qsErr == NoCallError)
+                {
+                    locals.qdHeldAfter = qpi.numberOfShares(locals.qdogeAsset,
+                        AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
+                    locals.qdBought = (locals.qdHeldAfter > locals.qdHeldBefore)
+                        ? (uint64)(locals.qdHeldAfter - locals.qdHeldBefore) : 0;
+                    if (locals.qdBought > 0)
+                    {
+                        state.mut().qdogeUnburned += locals.qdBought;
+                        locals.distributed += locals.qdogeCut; // QU spent (refund -> left in balance, burned below)
+                    }
+                }
             }
         }
+        // Burn QDOGE bought here or in an earlier split. QSWAP manages swapped shares, and a
+        // contract can only burn shares it manages itself, so take management of exactly that many
+        // first, then send them to NULL_ID.
+        if (state.get().qdogeUnburned > 0)
+        {
+            locals.burnNow = state.get().qdogeUnburned;
+            locals.qMgIn.asset = locals.qdogeAsset;
+            locals.qMgIn.numberOfShares = (sint64)locals.burnNow;
+            locals.qMgIn.newManagingContractIndex = (uint32)SELF_INDEX;
+            INVOKE_OTHER_CONTRACT_PROCEDURE_E(QSWAP, TransferShareManagementRights,
+                locals.qMgIn, locals.qMgOut, 0, mgErr);
+            if (mgErr == NoCallError && locals.qMgOut.transferredNumberOfShares > 0)
+            {
+                locals.burnRem = qpi.transferShareOwnershipAndPossession(
+                    locals.qdogeAsset.assetName, locals.qdogeAsset.issuer,
+                    SELF, SELF, locals.qMgOut.transferredNumberOfShares, NULL_ID);
+                if (locals.burnRem >= 0)
+                    state.mut().qdogeUnburned -= (uint64)locals.qMgOut.transferredNumberOfShares;
+            }
+        }
+
+        // 10%: QPAY -- earmark to the buy-&-burn pot (executed by BuyAndBurnQpay; QX is async).
+        if (locals.qpayCut > 0)
+        {
+            state.mut().qpayBurnPot += locals.qpayCut;
+            locals.distributed += locals.qpayCut;
+        }
+
+        // Remaining 2% + all rounding / failed-leg leftovers get burned.
+        locals.burnCut = input.amount - locals.distributed;
+        if (locals.burnCut > 0) qpi.burn((sint64)locals.burnCut);
+    }
+
+    // BuyAndBurnQpay: spend the earmarked qpayBurnPot (the 10% QPAY leg of the revenue split)
+    // buying QPAY on QX and burning it. QX is an order book (not an atomic swap like QSWAP), so
+    // this runs on demand, callable by anyone -- it takes no fee (any reward is refunded). It
+    // places a bid at QREWARDS_QPAY_MAX_PRICE, which crosses any resting ask at or below that
+    // price; the unfilled remainder is cancelled to reclaim its escrowed QU, so only the QU that
+    // actually filled leaves the pot. QX manages the bought shares, so management is taken before
+    // they are sent to NULL_ID (the burn). Leftover QPAY from a prior partial run is burned too.
+    struct BuyAndBurnQpay_input { };
+    struct BuyAndBurnQpay_output { uint32 returnCode; uint64 spent; uint64 bought; uint64 burned; uint64 potLeft; };
+    struct BuyAndBurnQpay_locals
+    {
+        uint64 pot; sint64 shares; uint64 balBefore; uint64 balAfter; uint64 spent;
+        Asset qpayAsset; sint64 heldBefore; sint64 heldAfter; uint64 bought; sint64 burnRem;
+        Entity ent;
+        QX::AddToBidOrder_input bidIn; QX::AddToBidOrder_output bidOut;
+        QX::RemoveFromBidOrder_input remIn; QX::RemoveFromBidOrder_output remOut;
+        QX::TransferShareManagementRights_input mgIn; QX::TransferShareManagementRights_output mgOut;
+    };
+    PUBLIC_PROCEDURE_WITH_LOCALS(BuyAndBurnQpay)
+    {
+        output.returnCode = 0; output.spent = 0; output.bought = 0; output.burned = 0;
+        // This procedure takes no fee -- refund anything sent with the call.
+        if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
+
+        locals.qpayAsset.issuer = ID(
+            _Q, _P, _A, _Y, _N, _O, _W, _S,
+            _W, _Z, _M, _G, _H, _F, _E, _A,
+            _E, _V, _J, _X, _G, _Z, _A, _V,
+            _S, _H, _A, _B, _A, _Z, _D, _D,
+            _B, _D, _I, _H, _T, _E, _B, _O,
+            _P, _C, _O, _G, _H, _R, _G, _B,
+            _C, _Y, _C, _U, _Z, _O, _H, _C);
+        locals.qpayAsset.assetName = QREWARDS_QPAY_ASSETNAME;
+
+        locals.pot = state.get().qpayBurnPot;
+        if (locals.pot >= (uint64)QREWARDS_QPAY_MAX_PRICE && qpi.isContractId(id(QX_CONTRACT_INDEX, 0, 0, 0)))
+        {
+            locals.shares = (sint64)div(locals.pot, (uint64)QREWARDS_QPAY_MAX_PRICE);
+            qpi.getEntity(SELF, locals.ent);
+            locals.balBefore = (uint64)(locals.ent.incomingAmount - locals.ent.outgoingAmount);
+            locals.heldBefore = qpi.numberOfShares(locals.qpayAsset,
+                AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
+
+            // Bid at the ceiling price; QX fills against asks <= price, rests the remainder.
+            locals.bidIn.issuer = locals.qpayAsset.issuer;
+            locals.bidIn.assetName = locals.qpayAsset.assetName;
+            locals.bidIn.price = QREWARDS_QPAY_MAX_PRICE;
+            locals.bidIn.numberOfShares = locals.shares;
+            INVOKE_OTHER_CONTRACT_PROCEDURE_E(QX, AddToBidOrder,
+                locals.bidIn, locals.bidOut, locals.shares * QREWARDS_QPAY_MAX_PRICE, bidErr);
+
+            locals.heldAfter = qpi.numberOfShares(locals.qpayAsset,
+                AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
+            locals.bought = (locals.heldAfter > locals.heldBefore)
+                ? (uint64)(locals.heldAfter - locals.heldBefore) : 0;
+
+            // Cancel the unfilled resting remainder to reclaim its escrowed QU.
+            if (bidErr == NoCallError && (uint64)locals.shares > locals.bought)
+            {
+                locals.remIn.issuer = locals.qpayAsset.issuer;
+                locals.remIn.assetName = locals.qpayAsset.assetName;
+                locals.remIn.price = QREWARDS_QPAY_MAX_PRICE;
+                locals.remIn.numberOfShares = (sint64)((uint64)locals.shares - locals.bought);
+                INVOKE_OTHER_CONTRACT_PROCEDURE_E(QX, RemoveFromBidOrder,
+                    locals.remIn, locals.remOut, 0, remErr);
+            }
+
+            qpi.getEntity(SELF, locals.ent);
+            locals.balAfter = (uint64)(locals.ent.incomingAmount - locals.ent.outgoingAmount);
+            locals.spent = (locals.balBefore > locals.balAfter) ? (locals.balBefore - locals.balAfter) : 0;
+            if (locals.spent > locals.pot) locals.spent = locals.pot;
+            state.mut().qpayBurnPot = locals.pot - locals.spent;
+            output.spent = locals.spent;
+            output.bought = locals.bought;
+        }
+
+        // Burn QPAY held (bought now, or left from a prior partial run). QX manages traded shares,
+        // so take management of what SELF holds, then send it to NULL_ID.
+        locals.heldAfter = qpi.numberOfShares(locals.qpayAsset,
+            AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
+        if (locals.heldAfter > 0 && qpi.isContractId(id(QX_CONTRACT_INDEX, 0, 0, 0)))
+        {
+            locals.mgIn.asset = locals.qpayAsset;
+            locals.mgIn.numberOfShares = locals.heldAfter;
+            locals.mgIn.newManagingContractIndex = (uint32)SELF_INDEX;
+            INVOKE_OTHER_CONTRACT_PROCEDURE_E(QX, TransferShareManagementRights,
+                locals.mgIn, locals.mgOut, 0, mgErr);
+            if (mgErr == NoCallError && locals.mgOut.transferredNumberOfShares > 0)
+            {
+                locals.burnRem = qpi.transferShareOwnershipAndPossession(
+                    locals.qpayAsset.assetName, locals.qpayAsset.issuer,
+                    SELF, SELF, locals.mgOut.transferredNumberOfShares, NULL_ID);
+                if (locals.burnRem >= 0) output.burned = (uint64)locals.mgOut.transferredNumberOfShares;
+            }
+        }
+        output.potLeft = state.get().qpayBurnPot;
     }
 
     // Distribute an asset (token) held by SELF pro-rata to QREWARDS shareholders.
@@ -1311,11 +1538,12 @@ public:
 
         if (locals.rev == 0) { output.returnCode = QREWARDS_SUCCESS; return; }
 
-        // 5% dividend fee, split 80% / 20% (20% -> QREWARDS shareholders for both).
-        //  - QU  : whole fee accrues to pendingDivFeeQU; split 80/20 at END_EPOCH.
-        //  - Token: distributed inline. 20% to shareholders in the token itself; the rest
-        //           (80% + dust + any failed shareholder sends) to the QPAY wallet. No QPAY
-        //           wallet set -> no fee taken on tokens.
+        // 1% management fee skimmed from every dividend (matches QPool).
+        //  - QU  : whole fee accrues to pendingDivFeeQU and is flushed at END_EPOCH through the
+        //          six-way revenue split (shareholders / dev / QTREAT / QPAYHUB / QDOGE / QPAY).
+        //  - Token: distributed inline (the six-way split is QU-denominated). 20% to shareholders
+        //           in the token itself; the rest (80% + dust + any failed shareholder sends) to
+        //           the QPAY wallet. No QPAY wallet set -> no fee taken on tokens.
         locals.fee = div(locals.rev * QREWARDS_DIVIDEND_FEE_PCT, 100ULL);
         if (locals.fee > 0)
         {
@@ -1591,13 +1819,16 @@ public:
     }
 
     struct getPlatform_input { };
-    struct getPlatform_output { id platformOwner; id qpayhubAddress; id qpayTokenDividendsAddress; uint64 createPoolFee; uint32 numPools; uint8 distributionMode; uint32 streamDelayTicks; uint32 streamBatchSize; uint8 cycleActive; };
+    struct getPlatform_output { id platformOwner; id qpayhubAddress; id qpayTokenDividendsAddress; id devAddress; uint64 createPoolFee; uint64 qpayBurnPot; uint64 qdogeUnburned; uint32 numPools; uint8 distributionMode; uint32 streamDelayTicks; uint32 streamBatchSize; uint8 cycleActive; };
     PUBLIC_FUNCTION(getPlatform)
     {
         output.platformOwner = state.get().platformOwner;
         output.qpayhubAddress = state.get().qpayhubAddress;
         output.qpayTokenDividendsAddress = state.get().qpayTokenDividendsAddress;
+        output.devAddress = state.get().devAddress;
         output.createPoolFee = state.get().createPoolFee;
+        output.qpayBurnPot = state.get().qpayBurnPot;
+        output.qdogeUnburned = state.get().qdogeUnburned;
         output.numPools = state.get().numPools;
         output.distributionMode = state.get().distributionMode;
         output.streamDelayTicks = state.get().streamDelayTicks;
@@ -1698,6 +1929,7 @@ public:
         REGISTER_USER_PROCEDURE(registerNFT, 18);
         REGISTER_USER_PROCEDURE(updateNFT, 19);
         REGISTER_USER_PROCEDURE(removeNFT, 20);
+        REGISTER_USER_PROCEDURE(BuyAndBurnQpay, 21);
     }
 
     INITIALIZE()
@@ -1720,6 +1952,12 @@ public:
         state.mut().createPoolFee = QREWARDS_DEFAULT_CREATE_FEE;
         state.mut().pendingDivFeeQU = 0;
         state.mut().numPools = 0;
+
+        // Dev wallet: 10% leg of the six-way QU dividend-revenue split.
+        // BOZZATALHMJDPFHPLHSMAQDFJOXCLTTURQCGPMMNYDPIGJHSPMFYJAJE(MEED checksum).
+        state.mut().devAddress = ID(_B, _O, _Z, _Z, _A, _T, _A, _L, _H, _M, _J, _D, _P, _F, _H, _P, _L, _H, _S, _M, _A, _Q, _D, _F, _J, _O, _X, _C, _L, _T, _T, _U, _R, _Q, _C, _G, _P, _M, _M, _N, _Y, _D, _P, _I, _G, _J, _H, _S, _P, _M, _F, _Y, _J, _A, _J, _E);
+        state.mut().qpayBurnPot = 0;
+        state.mut().qdogeUnburned = 0;
 
         // Streamed distribution: dormant by default (END_EPOCH mode). Protocol owner flips it on.
         state.mut().distributionMode = QREWARDS_DIST_END_EPOCH;
@@ -1748,8 +1986,8 @@ public:
     struct END_EPOCH_locals
     {
         uint32 i;
-        DistributeDivFee_input ddfi;
-        DistributeDivFee_output ddfo;
+        DistributeRevenue_input ddfi;
+        DistributeRevenue_output ddfo;
         DistributePool_input dpi;
         DistributePool_output dpo;
         PoolMeta meta;
@@ -1764,12 +2002,13 @@ public:
         // deactivated here. END_EPOCH only flushes the dividend fee and (in END_EPOCH mode)
         // distributes the pots.
 
-        // 1) Flush the accrued 5% QU dividend fee: 80% QPAYHUB / 20% QREWARDS shareholders.
+        // 1) Flush the accrued 1% QU dividend fee through the six-way revenue split
+        //    (shareholders / dev / QTREAT / QPAYHUB / QDOGE buy-burn / QPAY buy-burn / burn).
         if (state.get().pendingDivFeeQU > 0)
         {
             locals.ddfi.amount = state.get().pendingDivFeeQU;
-            CALL(DistributeDivFee, locals.ddfi, locals.ddfo);
-            state.mut().pendingDivFeeQU = 0;
+            state.mut().pendingDivFeeQU = 0; // zero before CALL: the split's cross-contract legs re-enter END_* safely
+            CALL(DistributeRevenue, locals.ddfi, locals.ddfo);
         }
 
         // 2) Distribute pots. In END_EPOCH mode, pay every active pool now (one tick). In
@@ -1879,7 +2118,7 @@ public:
 
         locals.cur = locals.meta.currencies.get(0); // slot 0 is always QU
         locals.rev = (uint64)input.amount;
-        // 5% dividend fee -> pendingDivFeeQU (flushed 80/20 at END_EPOCH); 95% to the pot.
+        // 1% dividend fee -> pendingDivFeeQU (flushed via six-way split at END_EPOCH); 99% to the pot.
         locals.fee = div(locals.rev * QREWARDS_DIVIDEND_FEE_PCT, 100ULL);
         if (locals.fee > 0)
         {

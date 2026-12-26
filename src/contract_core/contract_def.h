@@ -302,30 +302,43 @@
 #undef CONTRACT_STATE_TYPE
 #undef CONTRACT_STATE2_TYPE
 
-// Index reservations only: on the live chain, 29 = QPAYHUB (qubic/core PR #1015)
-// and 30 = another already-deployed contract. Neither is part of this fork; these
-// empty placeholders keep the positional array consistent so QREWARDS is index 31.
-#define QRWRSV29_CONTRACT_INDEX 29
-#define CONTRACT_INDEX QRWRSV29_CONTRACT_INDEX
-#define CONTRACT_STATE_TYPE QRWRSV29
-#define CONTRACT_STATE2_TYPE QRWRSV292
-#include "contracts/QRewardsReserved29.h"
+// Interface-compatible stubs mirroring the live chain (qubic/core v1.318.0):
+// 29 = QPAYHUB, 30 = QTREAT, 31 = QPUMP. This fork does not rebase the node onto
+// v1.318.0, so these are minimal stand-ins (see each header). They keep the positional
+// contract array aligned with the live chain and expose exactly the call surface QREWARDS
+// uses (QTREAT::DepositDividends, QU transfers to QPAYHUB), so QREWARDS lands at index 32 --
+// which must sit above QSWAP/QX/QTREAT for its cross-contract revenue-split calls.
+#define QPAYHUB_CONTRACT_INDEX 29
+#define CONTRACT_INDEX QPAYHUB_CONTRACT_INDEX
+#define CONTRACT_STATE_TYPE QPAYHUB
+#define CONTRACT_STATE2_TYPE QPAYHUB2
+#include "contracts/QPayhub.h"
 
 #undef CONTRACT_INDEX
 #undef CONTRACT_STATE_TYPE
 #undef CONTRACT_STATE2_TYPE
 
-#define QRWRSV30_CONTRACT_INDEX 30
-#define CONTRACT_INDEX QRWRSV30_CONTRACT_INDEX
-#define CONTRACT_STATE_TYPE QRWRSV30
-#define CONTRACT_STATE2_TYPE QRWRSV302
-#include "contracts/QRewardsReserved30.h"
+#define QTREAT_CONTRACT_INDEX 30
+#define CONTRACT_INDEX QTREAT_CONTRACT_INDEX
+#define CONTRACT_STATE_TYPE QTREAT
+#define CONTRACT_STATE2_TYPE QTREAT2
+#include "contracts/QTREAT.h"
 
 #undef CONTRACT_INDEX
 #undef CONTRACT_STATE_TYPE
 #undef CONTRACT_STATE2_TYPE
 
-#define QREWARDS_CONTRACT_INDEX 31
+#define QPUMP_CONTRACT_INDEX 31
+#define CONTRACT_INDEX QPUMP_CONTRACT_INDEX
+#define CONTRACT_STATE_TYPE QPUMP
+#define CONTRACT_STATE2_TYPE QPUMP2
+#include "contracts/Qpump.h"
+
+#undef CONTRACT_INDEX
+#undef CONTRACT_STATE_TYPE
+#undef CONTRACT_STATE2_TYPE
+
+#define QREWARDS_CONTRACT_INDEX 32
 #define CONTRACT_INDEX QREWARDS_CONTRACT_INDEX
 #define CONTRACT_STATE_TYPE QREWARDS
 #define CONTRACT_STATE2_TYPE QREWARDS2
@@ -446,11 +459,12 @@ constexpr struct ContractDescription
     {"QUSINO", 208, 10000, sizeof(QUSINO::StateData)}, // proposal in epoch 206, IPO in 207, construction and first use in 208
     {"ESCROW", 210, 10000, sizeof(ESCROW::StateData)}, // proposal in epoch 208, IPO in 209, construction and first use in 210
     {"GGWP", 218, 10000, sizeof(WOLFPACK::StateData)}, // proposal in epoch 216, IPO in 217, construction and first use in 218
-    // Index reservations (not in this fork): 29 = QPAYHUB (qubic/core PR #1015),
-    // 30 = another already-deployed contract. Empty placeholders so QREWARDS is 31.
-    {"RSV29", 231, 10000, sizeof(QRWRSV29::StateData)},
-    {"RSV30", 231, 10000, sizeof(QRWRSV30::StateData)},
-    {"QREWARD", 232, 10000, sizeof(QREWARDS::StateData)}, // index 31; asset ticker <=7 chars; construction epoch placeholder
+    // Interface-compatible stubs mirroring the live chain: 29 = QPAYHUB, 30 = QTREAT,
+    // 31 = QPUMP (minimal stand-ins; see each header). QREWARDS is index 32.
+    {"QPAYHUB", 231, 10000, sizeof(QPAYHUB::StateData)},
+    {"QTREAT", 231, 10000, sizeof(QTREAT::StateData)},
+    {"QPUMP", 231, 10000, sizeof(QPUMP::StateData)},
+    {"QREWARD", 232, 10000, sizeof(QREWARDS::StateData)}, // index 32; asset ticker <=7 chars; construction epoch placeholder
     // new contracts should be added above this line
 #ifdef INCLUDE_CONTRACT_TEST_EXAMPLES
     {"TESTEXA", 138, 10000, sizeof(TESTEXA::StateData)},
@@ -583,8 +597,9 @@ static void initializeContracts()
     REGISTER_CONTRACT_FUNCTIONS_AND_PROCEDURES(QUSINO);
     REGISTER_CONTRACT_FUNCTIONS_AND_PROCEDURES(ESCROW);
     REGISTER_CONTRACT_FUNCTIONS_AND_PROCEDURES(WOLFPACK);
-    REGISTER_CONTRACT_FUNCTIONS_AND_PROCEDURES(QRWRSV29);
-    REGISTER_CONTRACT_FUNCTIONS_AND_PROCEDURES(QRWRSV30);
+    REGISTER_CONTRACT_FUNCTIONS_AND_PROCEDURES(QPAYHUB);
+    REGISTER_CONTRACT_FUNCTIONS_AND_PROCEDURES(QTREAT);
+    REGISTER_CONTRACT_FUNCTIONS_AND_PROCEDURES(QPUMP);
     REGISTER_CONTRACT_FUNCTIONS_AND_PROCEDURES(QREWARDS);
     // new contracts should be added above this line
 #ifdef INCLUDE_CONTRACT_TEST_EXAMPLES
