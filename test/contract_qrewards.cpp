@@ -29,7 +29,6 @@ public:
     uint32 poolNumAssets(uint64 p) const { return poolMeta.get(p).numAssets; }
     uint8 poolNumCurrencies(uint64 p) const { return poolMeta.get(p).numCurrencies; }
     uint8 poolActive(uint64 p) const { return poolMeta.get(p).active; }
-    uint8 poolPaused(uint64 p) const { return poolMeta.get(p).paused; }
     uint64 poolLastTotalWeight(uint64 p) const { return poolMeta.get(p).lastTotalWeight; }
     uint64 poolPot(uint64 p, uint32 k) const { return poolMeta.get(p).currencies.get(k).pot; }
     uint64 poolDistributable(uint64 p, uint32 k) const { return poolMeta.get(p).currencies.get(k).distributable; }
@@ -139,17 +138,9 @@ public:
         return output.returnCode;
     }
 
-    sint32 depositOperating(const id& caller, uint64 poolId, uint64 amount)
+    sint32 setPlatformParams(const id& caller, uint64 createFee)
     {
-        QREWARDS::depositOperating_input input{ poolId };
-        QREWARDS::depositOperating_output output;
-        invokeUserProcedure(QREWARDS_CONTRACT_INDEX, 7, input, output, caller, amount);
-        return output.returnCode;
-    }
-
-    sint32 setPlatformParams(const id& caller, uint64 createFee, uint64 operatingFee)
-    {
-        QREWARDS::setPlatformParams_input input{ createFee, operatingFee };
+        QREWARDS::setPlatformParams_input input{ createFee };
         QREWARDS::setPlatformParams_output output;
         invokeUserProcedure(QREWARDS_CONTRACT_INDEX, 8, input, output, caller, 0);
         return output.returnCode;
@@ -231,7 +222,6 @@ public:
     void enableStreamed(uint32 batchSize)
     {
         becomeOwner();
-        EXPECT_EQ(setPlatformParams(QR_ADMIN, QREWARDS_DEFAULT_CREATE_FEE, 0ULL), QREWARDS_SUCCESS); // no operating fee
         EXPECT_EQ(setDistributionMode(QR_ADMIN, QREWARDS_DIST_STREAMED), QREWARDS_SUCCESS);
         getState()->streamBatchSize = batchSize;
     }
@@ -255,13 +245,12 @@ public:
         return output.weight;
     }
 
-    uint64 getPoolPot(uint64 poolId, uint32 k, uint64& lastTotalWeight, uint8& paused)
+    uint64 getPoolPot(uint64 poolId, uint32 k, uint64& lastTotalWeight)
     {
         QREWARDS::getPool_input input{ poolId };
         QREWARDS::getPool_output output;
         callFunction(QREWARDS_CONTRACT_INDEX, 1, input, output);
         lastTotalWeight = output.lastTotalWeight;
-        paused = output.paused;
         return output.currencyPot.get(k);
     }
 
@@ -304,12 +293,11 @@ public:
         return total;
     }
 
-    // Claim platform ownership and disable the operating fee so distribution tests
-    // are not perturbed by pool pausing.
+    // Retained for call-site compatibility. Pools no longer have an operating fee and are never
+    // paused/deactivated, so this just claims platform ownership for owner-gated setup.
     void disableOperatingFee()
     {
         becomeOwner();
-        EXPECT_EQ(setPlatformParams(QR_ADMIN, QREWARDS_DEFAULT_CREATE_FEE, 0ULL), QREWARDS_SUCCESS);
     }
 };
 
@@ -331,29 +319,25 @@ TEST(ContractQRewards, CreatePoolAndWeight)
     EXPECT_EQ(t.previewWeight(pool, QR_BOB), 0u);
 }
 
-// A pool that misses its operating fee long enough to be deactivated refunds its remaining
-// funds (pot + distributable + leftover operating balance) to the pool admin.
-TEST(ContractQRewards, RefundOnDeactivation)
+// Pools created with more than the create fee refund the excess to the creator (there is no
+// operating fee to seed), and the pool stays active forever.
+TEST(ContractQRewards, CreatePoolRefundsExcessAndRunsForever)
 {
     ContractTestingQRewards t;
     increaseEnergy(QR_ADMIN, 10000000000ULL);
     increaseEnergy(QR_FUND, 5000000000ULL);
 
-    // 50,000 operating buffer (< 100,000 fee) so the pool pauses from the first END_EPOCH.
+    long long adminBefore = getBalance(QR_ADMIN);
     uint64 pool = t.createPool(QR_ADMIN, 0, QREWARDS_DEFAULT_CREATE_FEE + 50000ULL);
+    // The 50,000 excess over the create fee is refunded to the creator.
+    EXPECT_EQ(adminBefore - getBalance(QR_ADMIN), (long long)QREWARDS_DEFAULT_CREATE_FEE);
+
     t.depositQU(QR_FUND, pool, 10000ULL); // pot 9500 (fee 500)
     EXPECT_EQ(t.getState()->poolPot(pool, 0), 9500u);
 
-    t.endEpoch(); // underfunded -> paused (missed 1)
-    t.endEpoch(); // paused (missed 2)
+    // Many epochs pass with no operating fee: the pool is never paused or deactivated.
+    t.endEpoch(); t.endEpoch(); t.endEpoch(); t.endEpoch();
     EXPECT_EQ(t.getState()->poolActive(pool), 1);
-
-    long long adminBefore = getBalance(QR_ADMIN);
-    t.endEpoch(); // missed 3 > MAX -> deactivate + refund to admin
-    EXPECT_EQ(t.getState()->poolActive(pool), 0);
-    // Refund = pot (9500) + leftover operating balance (50000) = 59500.
-    EXPECT_EQ(getBalance(QR_ADMIN) - adminBefore, 59500LL);
-    EXPECT_EQ(t.getState()->poolPot(pool, 0), 0u);
 }
 
 // Regression: the weight multiply must not overflow uint64. With unit=1, weight=100x and a
@@ -534,7 +518,7 @@ TEST(ContractQRewards, QuDividendFeeRouting)
     increaseEnergy(QR_FUND, 5000000000ULL);
 
     t.becomeOwner();
-    EXPECT_EQ(t.setPlatformParams(QR_ADMIN, QREWARDS_DEFAULT_CREATE_FEE, 0ULL), QREWARDS_SUCCESS);
+    EXPECT_EQ(t.setPlatformParams(QR_ADMIN, QREWARDS_DEFAULT_CREATE_FEE), QREWARDS_SUCCESS);
     // qpayhubAddress is hardcoded to the QPAYHUB contract address id(29,0,0,0).
     const id hub = id(29, 0, 0, 0);
 
@@ -612,27 +596,6 @@ TEST(ContractQRewards, GetPoolsByAdmin)
     EXPECT_EQ(total, 2u);
     EXPECT_EQ(count, 2u);
     EXPECT_EQ(first, 0u);
-}
-
-TEST(ContractQRewards, OperatingFeePauseStopsDistribution)
-{
-    ContractTestingQRewards t;
-    increaseEnergy(QR_ADMIN, 10000000000ULL);
-    increaseEnergy(QR_ALICE, 5000000000ULL);
-    increaseEnergy(QR_FUND, 5000000000ULL);
-
-    // Create pool with NO operating buffer (fee exactly createFee) -> first END_EPOCH
-    // pauses it, so its pot is NOT distributed (it carries).
-    uint64 pool = t.createPool(QR_ADMIN, 0, QREWARDS_DEFAULT_CREATE_FEE);
-    t.issueAsset(QR_ALICE, QR_TOKEN, 50000000LL);
-    t.registerAsset(QR_ADMIN, pool, QR_TOKEN, QR_ALICE, 1000000ULL, 10000, 0);
-    t.depositQU(QR_FUND, pool, 10000ULL); // pot 9500
-
-    long long a0 = getBalance(QR_ALICE);
-    t.endEpoch(); // operatingBalance 0 < 100k -> paused -> no distribution
-    EXPECT_EQ(t.getState()->poolPaused(pool), 1);
-    EXPECT_EQ(getBalance(QR_ALICE) - a0, 0LL);   // nothing distributed
-    EXPECT_EQ(t.getState()->poolPot(pool, 0), 9500u); // pot carried
 }
 
 TEST(ContractQRewards, FundingRouteCreditsPot)
@@ -872,48 +835,6 @@ TEST(ContractQRewards, ListModeExcludesContractRecipient)
 }
 
 // -------------------------------------------------------------------------------------
-// Fix 2: routed QU must not be stranded for paused or inactive pools.
-// -------------------------------------------------------------------------------------
-
-// A paused (still active) pool accrues routed QU to its pot instead of dropping it.
-TEST(ContractQRewards, RoutedQUCreditsPausedPool)
-{
-    ContractTestingQRewards t;
-    increaseEnergy(QR_ADMIN, 10000000000ULL);
-    increaseEnergy(QR_FUND, 5000000000ULL);
-
-    // Default operating fee (100k) with no buffer -> first END_EPOCH pauses the pool.
-    uint64 pool = t.createPool(QR_ADMIN, 0, QREWARDS_DEFAULT_CREATE_FEE);
-    EXPECT_EQ(t.setFundingRoute(QR_FUND, pool, 0), QREWARDS_SUCCESS);
-    t.endEpoch();
-    EXPECT_EQ(t.getState()->poolPaused(pool), 1);
-    EXPECT_EQ(t.getState()->poolActive(pool), 1);
-
-    uint64 potBefore = t.getState()->poolPot(pool, 0);
-    t.simulateIncomingTransfer(QR_FUND, 20000LL); // 5% fee -> 19000 to pot
-    EXPECT_EQ(t.getState()->poolPot(pool, 0) - potBefore, 19000u); // credited, not stranded
-    EXPECT_EQ(t.getState()->pendingDivFeeQUOf(), 1000u);
-}
-
-// A deactivated pool forwards routed QU to its (non-contract) admin.
-TEST(ContractQRewards, RoutedQUForwardedToAdminWhenPoolInactive)
-{
-    ContractTestingQRewards t;
-    increaseEnergy(QR_ADMIN, 10000000000ULL);
-    increaseEnergy(QR_FUND, 5000000000ULL);
-
-    uint64 pool = t.createPool(QR_ADMIN, 0, QREWARDS_DEFAULT_CREATE_FEE);
-    EXPECT_EQ(t.setFundingRoute(QR_FUND, pool, 0), QREWARDS_SUCCESS);
-    t.endEpoch(); t.endEpoch(); t.endEpoch(); // paused > MAX -> deactivated
-    EXPECT_EQ(t.getState()->poolActive(pool), 0);
-
-    long long admin0 = getBalance(QR_ADMIN);
-    t.simulateIncomingTransfer(QR_FUND, 20000LL);
-    // Forwarded in full to the admin (a dead pool takes no dividend fee), not stranded.
-    EXPECT_EQ(getBalance(QR_ADMIN) - admin0, 20000LL);
-}
-
-// -------------------------------------------------------------------------------------
 // Fix 3: streamed mode must keep `distributable` accurate and reset the cycle on a mode
 // switch, so funds are never recreated or double-spent.
 // -------------------------------------------------------------------------------------
@@ -954,42 +875,4 @@ TEST(ContractQRewards, ModeSwitchMidStreamNoDoublePay)
     EXPECT_EQ((getBalance(QR_ALICE) - a0) + (getBalance(QR_BOB) - b0), 9500LL);
     EXPECT_EQ(t.getState()->poolPot(pool, 0), 0u);
     EXPECT_EQ(t.getState()->poolDistributable(pool, 0), 0u);
-}
-
-// A pool deactivated mid-cycle (its frozen amount refunded) is abandoned by the stream,
-// not paid again from the stale frozen amount.
-TEST(ContractQRewards, StreamSkipsPoolDeactivatedMidCycle)
-{
-    ContractTestingQRewards t;
-    increaseEnergy(QR_ADMIN, 10000000000ULL);
-    increaseEnergy(QR_ALICE, 5000000000ULL);
-    increaseEnergy(QR_BOB, 5000000000ULL);
-    increaseEnergy(QR_FUND, 5000000000ULL);
-
-    t.enableStreamed(1u);
-    uint64 pool = t.createPool(QR_ADMIN, 0, QREWARDS_DEFAULT_CREATE_FEE);
-    t.issueAsset(QR_ALICE, QR_TOKEN, 50000000LL);
-    t.registerAsset(QR_ADMIN, pool, QR_TOKEN, QR_ALICE, 1000000ULL, 10000, 0);
-    t.transferAsset(QR_ALICE, QR_TOKEN, QR_ALICE, 25000000LL, QR_BOB);
-    t.depositQU(QR_FUND, pool, 10000ULL); // pot 9500
-
-    t.beginEpoch();
-    system.tick += QREWARDS_STREAM_DELAY_TICKS;
-    t.endTick(); // freeze (9500 -> distributable, snapshot)
-    t.endTick(); // currency start; nothing paid yet
-    EXPECT_EQ(t.getState()->poolDistributable(pool, 0), 9500u);
-
-    // Simulate what END_EPOCH does when deactivating: mark inactive and refund (zero) the funds.
-    QREWARDS::PoolMeta m = t.getState()->poolMeta.get(pool);
-    m.active = 0;
-    QREWARDS::DivCurrency c = m.currencies.get(0);
-    c.pot = 0; c.distributable = 0;
-    m.currencies.set(0, c);
-    t.getState()->poolMeta.set(pool, m);
-
-    long long a0 = getBalance(QR_ALICE), b0 = getBalance(QR_BOB);
-    for (int i = 0; i < 6; i++) t.endTick(); // resume: PAYING must skip the inactive pool
-    EXPECT_EQ(getBalance(QR_ALICE) - a0, 0LL); // no payout from the stale frozen amount
-    EXPECT_EQ(getBalance(QR_BOB) - b0, 0LL);
-    EXPECT_EQ(t.getState()->cycleActiveOf(), 0); // cycle finished after skipping the pool
 }

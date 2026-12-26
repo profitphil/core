@@ -59,10 +59,8 @@ constexpr uint32 QREWARDS_MAX_WEIGHT_BPS       = 1000000;        // cap weight a
 constexpr uint64 QREWARDS_MAX_LIST_WEIGHT      = 1000000000000ULL; // 1e12: per-recipient list weight cap
                                                                    // (keeps pot*weight well within uint128; ample for any pro-rata scheme)
 constexpr uint64 QREWARDS_DEFAULT_CREATE_FEE   = 5000000ULL;     // 5M QU to create a pool; protocol-owner tunable
-constexpr uint64 QREWARDS_DEFAULT_OPERATING_FEE = 100000ULL;     // 100k QU/epoch per pool; protocol-owner tunable
-constexpr uint64 QREWARDS_FEE_SHAREHOLDER_PCT  = 70;             // create/operating fee split: 70% QREWARDS shareholders
+constexpr uint64 QREWARDS_FEE_SHAREHOLDER_PCT  = 70;             // create fee split: 70% QREWARDS shareholders
 constexpr uint64 QREWARDS_FEE_QPAYHUB_PCT      = 15;             // 15% QPAYHUB dividends address (rest burned)
-constexpr uint32 QREWARDS_MAX_MISSED_EPOCHS    = 2;              // paused this many epochs, then deactivated
 constexpr uint64 QREWARDS_DIVIDEND_FEE_PCT     = 5;              // 5% fee skimmed from every dividend deposit
 constexpr uint64 QREWARDS_DIVFEE_QPAYHUB_PCT   = 80;            // of the 5% fee: 80% QPAYHUB (QU) / QPAY wallet (token)
 constexpr uint64 QREWARDS_DIVFEE_SHAREHOLDER_PCT = 20;          // of the 5% fee: 20% QREWARDS shareholders
@@ -96,7 +94,7 @@ constexpr sint32 QREWARDS_INSUFFICIENT_FEE   = 9;
 constexpr sint32 QREWARDS_NOT_PLATFORM_OWNER = 10;
 constexpr sint32 QREWARDS_CURRENCIES_FULL    = 11;
 constexpr sint32 QREWARDS_TRANSFER_FAILED    = 12;
-constexpr sint32 QREWARDS_POOL_PAUSED        = 13;
+constexpr sint32 QREWARDS_POOL_PAUSED        = 13;  // retired: pools are never paused (no operating fee)
 
 // log types
 constexpr uint32 QREWARDS_LOG_SUCCESS       = 0;
@@ -167,16 +165,13 @@ public:
     {
         id     admin;
         uint64 label;             // short packed name (optional)
-        uint64 operatingBalance;  // QU reserve for the per-epoch operating fee
         uint64 lastTotalWeight;   // total weight at the last distribution (for front ends)
         uint32 numAssets;
         uint32 numNfts;           // registered QBAY NFT ids (holdings mode)
-        uint32 missedEpochs;      // consecutive epochs the operating fee could not be paid
         uint32 listVersion;       // bumped by clearRecipients; only entries of the current version count
         uint32 listCount;         // live recipient-list entries for this pool (enforces QREWARDS_MAX_LIST_PER_POOL)
         uint8  numCurrencies;
-        uint8  active;            // 1 = pool exists (0 after deactivation)
-        uint8  paused;            // 1 = underfunded, not accruing/distributing
+        uint8  active;            // 1 = pool exists (slots run forever; no operating fee, no deactivation)
         uint8  targetMode;        // 0 = by holdings (default), 1 = by explicit recipient list
         Array<DivCurrency, QREWARDS_MAX_DIV_CURRENCIES> currencies;
     };
@@ -227,7 +222,6 @@ public:
         // dividends wallet; protocol-owner tunable.
         id qpayTokenDividendsAddress;
         uint64 createPoolFee;
-        uint64 operatingFee;   // per-pool per-epoch
 
         // --- Streamed distribution (dormant unless distributionMode == QREWARDS_DIST_STREAMED) ---
         uint8  distributionMode;     // 0 = END_EPOCH (default), 1 = streamed across END_TICKs
@@ -631,7 +625,7 @@ protected:
         locals.meta = state.get().poolMeta.get(input.poolId);
         // (A list-mode pool may have no registered assets, so don't skip on numAssets==0;
         //  an empty snapshot just yields totalWeight 0 and carries the pot.)
-        if (!locals.meta.active || locals.meta.paused) return;
+        if (!locals.meta.active) return;
 
         locals.spi.poolId = input.poolId;
         CALL(SnapshotPool, locals.spi, locals.spo);
@@ -734,7 +728,7 @@ protected:
                 // Start a pool: roll pot -> distributable, then freeze its snapshot (one unit).
                 // (A list-mode pool may have no registered assets; don't skip on numAssets==0.)
                 locals.meta = state.get().poolMeta.get(state.get().streamPoolCursor);
-                if (!locals.meta.active || locals.meta.paused)
+                if (!locals.meta.active)
                 {
                     state.mut().streamPoolCursor = state.get().streamPoolCursor + 1;
                     continue;
@@ -761,10 +755,9 @@ protected:
 
             // PAYING
             locals.meta = state.get().poolMeta.get(state.get().streamPoolCursor);
-            // Abandon a pool that was deactivated (its frozen amount was refunded to the admin at
-            // END_EPOCH) or paused mid-cycle: continuing to pay from the stale streamFrozenAmt would
-            // double-spend. The unpaid remainder stays in `distributable` and carries.
-            if (!locals.meta.active || locals.meta.paused)
+            // Defensive: skip an unused slot (pools run forever and are never deactivated, so this
+            // is normally always true for 0..numPools-1).
+            if (!locals.meta.active)
             {
                 state.mut().streamPoolCursor = state.get().streamPoolCursor + 1;
                 state.mut().streamState = QREWARDS_STREAM_IDLE;
@@ -856,17 +849,16 @@ public:
             output.returnCode = QREWARDS_MAX_POOLS_REACHED;
             return;
         }
-        // 70/15/15 split of the create fee; any excess seeds the pool's operating balance.
+        // 70/15/15 split of the create fee; any excess is refunded (pools have no operating fee).
         locals.dfi.amount = state.get().createPoolFee;
         CALL(DistributeFee, locals.dfi, locals.dfo);
+        if ((uint64)qpi.invocationReward() > state.get().createPoolFee)
+            qpi.transfer(qpi.invocator(), (sint64)((uint64)qpi.invocationReward() - state.get().createPoolFee));
 
         setMemory(locals.meta, 0);
         locals.meta.admin = qpi.invocator();
         locals.meta.label = input.label;
-        locals.meta.operatingBalance = (uint64)qpi.invocationReward() - state.get().createPoolFee;
         locals.meta.active = 1;
-        locals.meta.paused = 0;
-        locals.meta.missedEpochs = 0;
         // currency slot 0 = QU by default
         setMemory(locals.qu, 0);
         locals.qu.assetName = 0;
@@ -1279,11 +1271,10 @@ public:
             return;
         }
         locals.meta = state.get().poolMeta.get(input.poolId);
-        if (!locals.meta.active || locals.meta.paused || input.currencyIndex >= locals.meta.numCurrencies)
+        if (!locals.meta.active || input.currencyIndex >= locals.meta.numCurrencies)
         {
             if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
-            output.returnCode = (!locals.meta.active) ? QREWARDS_POOL_INACTIVE
-                               : (locals.meta.paused ? QREWARDS_POOL_PAUSED : QREWARDS_INVALID_INDEX);
+            output.returnCode = (!locals.meta.active) ? QREWARDS_POOL_INACTIVE : QREWARDS_INVALID_INDEX;
             return;
         }
         locals.cur = locals.meta.currencies.get(input.currencyIndex);
@@ -1355,43 +1346,13 @@ public:
         LOG_INFO(locals.log);
     }
 
-    // Top up a pool's operating balance (the per-epoch operating fee is drawn from it).
-    // Open to anyone; QU is taken from the invocation reward.
-    struct depositOperating_input { uint64 poolId; };
-    struct depositOperating_output { sint32 returnCode; uint64 operatingBalance; };
-    struct depositOperating_locals { PoolMeta meta; };
-    PUBLIC_PROCEDURE_WITH_LOCALS(depositOperating)
-    {
-        if (input.poolId >= state.get().numPools)
-        {
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
-            output.returnCode = QREWARDS_POOL_NOT_FOUND;
-            return;
-        }
-        locals.meta = state.get().poolMeta.get(input.poolId);
-        if (!locals.meta.active) // a deactivated pool cannot be revived
-        {
-            if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
-            output.returnCode = QREWARDS_POOL_INACTIVE;
-            return;
-        }
-        if (qpi.invocationReward() > 0)
-        {
-            locals.meta.operatingBalance += (uint64)qpi.invocationReward();
-            state.mut().poolMeta.set(input.poolId, locals.meta);
-        }
-        output.operatingBalance = locals.meta.operatingBalance;
-        output.returnCode = QREWARDS_SUCCESS;
-    }
-
-    struct setPlatformParams_input { uint64 createPoolFee; uint64 operatingFee; };
+    struct setPlatformParams_input { uint64 createPoolFee; };
     struct setPlatformParams_output { sint32 returnCode; };
     PUBLIC_PROCEDURE(setPlatformParams)
     {
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         if (qpi.invocator() != state.get().platformOwner) { output.returnCode = QREWARDS_NOT_PLATFORM_OWNER; return; }
         state.mut().createPoolFee = input.createPoolFee;
-        state.mut().operatingFee = input.operatingFee;
         output.returnCode = QREWARDS_SUCCESS;
     }
 
@@ -1500,14 +1461,11 @@ public:
     {
         id admin;
         uint64 label;
-        uint64 operatingBalance;
         uint64 lastTotalWeight;
         uint32 numAssets;
         uint32 numNfts;
-        uint32 missedEpochs;
         uint8 numCurrencies;
         uint8 active;
-        uint8 paused;
         uint8 targetMode;
         Array<uint64, QREWARDS_MAX_DIV_CURRENCIES> currencyAssetName;
         Array<uint64, QREWARDS_MAX_DIV_CURRENCIES> currencyPot;
@@ -1522,14 +1480,11 @@ public:
         locals.meta = state.get().poolMeta.get(input.poolId);
         output.admin = locals.meta.admin;
         output.label = locals.meta.label;
-        output.operatingBalance = locals.meta.operatingBalance;
         output.lastTotalWeight = locals.meta.lastTotalWeight;
         output.numAssets = locals.meta.numAssets;
         output.numNfts = locals.meta.numNfts;
-        output.missedEpochs = locals.meta.missedEpochs;
         output.numCurrencies = locals.meta.numCurrencies;
         output.active = locals.meta.active;
-        output.paused = locals.meta.paused;
         output.targetMode = locals.meta.targetMode;
         for (locals.k = 0; locals.k < locals.meta.numCurrencies; locals.k++)
         {
@@ -1622,14 +1577,13 @@ public:
     }
 
     struct getPlatform_input { };
-    struct getPlatform_output { id platformOwner; id qpayhubAddress; id qpayTokenDividendsAddress; uint64 createPoolFee; uint64 operatingFee; uint32 numPools; uint8 distributionMode; uint32 streamDelayTicks; uint32 streamBatchSize; uint8 cycleActive; };
+    struct getPlatform_output { id platformOwner; id qpayhubAddress; id qpayTokenDividendsAddress; uint64 createPoolFee; uint32 numPools; uint8 distributionMode; uint32 streamDelayTicks; uint32 streamBatchSize; uint8 cycleActive; };
     PUBLIC_FUNCTION(getPlatform)
     {
         output.platformOwner = state.get().platformOwner;
         output.qpayhubAddress = state.get().qpayhubAddress;
         output.qpayTokenDividendsAddress = state.get().qpayTokenDividendsAddress;
         output.createPoolFee = state.get().createPoolFee;
-        output.operatingFee = state.get().operatingFee;
         output.numPools = state.get().numPools;
         output.distributionMode = state.get().distributionMode;
         output.streamDelayTicks = state.get().streamDelayTicks;
@@ -1716,7 +1670,7 @@ public:
         REGISTER_USER_PROCEDURE(updateWeight, 4);
         REGISTER_USER_PROCEDURE(setPoolAdmin, 5);
         REGISTER_USER_PROCEDURE(depositDividend, 6);
-        REGISTER_USER_PROCEDURE(depositOperating, 7);
+        // index 7 (depositOperating) retired: pools have no operating fee.
         REGISTER_USER_PROCEDURE(setPlatformParams, 8);
         REGISTER_USER_PROCEDURE(TransferShareManagementRights, 9);
         REGISTER_USER_PROCEDURE(registerAssets, 10);
@@ -1750,7 +1704,6 @@ public:
         // (The 20% shareholder leg is unchanged.)
         state.mut().qpayTokenDividendsAddress = ID(_D, _P, _Q, _R, _L, _S, _Z, _S, _S, _C, _X, _I, _Y, _F, _I, _Q, _G, _B, _F, _B, _X, _X, _I, _S, _D, _D, _E, _B, _E, _G, _Q, _N, _W, _N, _T, _Q, _U, _E, _I, _F, _S, _C, _U, _W, _G, _H, _V, _X, _J, _P, _L, _F, _G, _M, _Y, _D);
         state.mut().createPoolFee = QREWARDS_DEFAULT_CREATE_FEE;
-        state.mut().operatingFee = QREWARDS_DEFAULT_OPERATING_FEE;
         state.mut().pendingDivFeeQU = 0;
         state.mut().numPools = 0;
 
@@ -1781,78 +1734,18 @@ public:
     struct END_EPOCH_locals
     {
         uint32 i;
-        uint64 fee;
-        uint64 collected;
-        PoolMeta meta;
-        DistributeFee_input dfi;
-        DistributeFee_output dfo;
         DistributeDivFee_input ddfi;
         DistributeDivFee_output ddfo;
         DistributePool_input dpi;
         DistributePool_output dpo;
-        uint32 k;
-        DivCurrency cur;
-        uint64 refundAmt;
     };
     END_EPOCH_WITH_LOCALS()
     {
-        // 1) Draw the per-epoch operating fee from each active pool; underfunded pools
-        //    are paused, and deactivated after being paused more than QREWARDS_MAX_MISSED_EPOCHS.
-        locals.fee = state.get().operatingFee;
-        locals.collected = 0;
-        for (locals.i = 0; locals.i < state.get().numPools; locals.i++)
-        {
-            locals.meta = state.get().poolMeta.get(locals.i);
-            if (!locals.meta.active) continue;
-            if (locals.fee == 0 || locals.meta.operatingBalance >= locals.fee)
-            {
-                locals.meta.operatingBalance -= locals.fee;
-                locals.collected += locals.fee;
-                locals.meta.paused = 0;
-                locals.meta.missedEpochs = 0;
-            }
-            else
-            {
-                locals.meta.paused = 1;
-                locals.meta.missedEpochs++;
-                if (locals.meta.missedEpochs > QREWARDS_MAX_MISSED_EPOCHS)
-                {
-                    locals.meta.active = 0; // paused > MAX epochs -> deactivate
-                    // Refund the deactivated pool's remaining funds to its admin so nothing is
-                    // stranded: each currency's (pot + distributable), plus the leftover
-                    // operating balance. Tokens are managed by SELF, so they transfer out.
-                    for (locals.k = 0; locals.k < locals.meta.numCurrencies; locals.k++)
-                    {
-                        locals.cur = locals.meta.currencies.get(locals.k);
-                        locals.refundAmt = locals.cur.pot + locals.cur.distributable;
-                        if (locals.refundAmt > 0)
-                        {
-                            if (locals.cur.assetName == 0 && locals.cur.issuer == NULL_ID)
-                                qpi.transfer(locals.meta.admin, (sint64)locals.refundAmt);
-                            else
-                                qpi.transferShareOwnershipAndPossession(locals.cur.assetName, locals.cur.issuer,
-                                    SELF, SELF, (sint64)locals.refundAmt, locals.meta.admin);
-                            locals.cur.pot = 0;
-                            locals.cur.distributable = 0;
-                            locals.meta.currencies.set(locals.k, locals.cur);
-                        }
-                    }
-                    if (locals.meta.operatingBalance > 0)
-                    {
-                        qpi.transfer(locals.meta.admin, (sint64)locals.meta.operatingBalance);
-                        locals.meta.operatingBalance = 0;
-                    }
-                }
-            }
-            state.mut().poolMeta.set(locals.i, locals.meta);
-        }
-        if (locals.collected > 0)
-        {
-            locals.dfi.amount = locals.collected;
-            CALL(DistributeFee, locals.dfi, locals.dfo);
-        }
+        // Pools run forever: there is no per-epoch operating fee, so no pool is ever paused or
+        // deactivated here. END_EPOCH only flushes the dividend fee and (in END_EPOCH mode)
+        // distributes the pots.
 
-        // 2) Flush the accrued 5% QU dividend fee: 80% QPAYHUB / 20% QREWARDS shareholders.
+        // 1) Flush the accrued 5% QU dividend fee: 80% QPAYHUB / 20% QREWARDS shareholders.
         if (state.get().pendingDivFeeQU > 0)
         {
             locals.ddfi.amount = state.get().pendingDivFeeQU;
@@ -1860,7 +1753,7 @@ public:
             state.mut().pendingDivFeeQU = 0;
         }
 
-        // 3) Distribute pots. In END_EPOCH mode, pay every active pool now (one tick). In
+        // 2) Distribute pots. In END_EPOCH mode, pay every active pool now (one tick). In
         //    streamed mode, END_TICK does it across the epoch, so skip here.
         if (state.get().distributionMode == QREWARDS_DIST_END_EPOCH)
         {
@@ -1921,21 +1814,9 @@ public:
         if (!state.get().fundingRoute.get(input.sourceId, locals.poolId)) return;
         if (locals.poolId >= state.get().numPools) return;
         locals.meta = state.get().poolMeta.get(locals.poolId);
-        if (locals.meta.numCurrencies == 0) return;
+        if (!locals.meta.active || locals.meta.numCurrencies == 0) return;
 
-        if (!locals.meta.active)
-        {
-            // Pool is deactivated and its pots were already refunded to the admin at deactivation.
-            // Forward this late routed QU to the admin too, so it is not stranded in the contract.
-            // __transfer refuses a contract/NULL destination inside this callback, so only a
-            // non-contract admin can receive it; otherwise it is left for the sender to reclaim by
-            // clearing their funding route (a contract admin cannot be paid from here).
-            if (!isReservedId(locals.meta.admin))
-                qpi.transfer(locals.meta.admin, input.amount);
-            return;
-        }
-        // Active pool (paused or not): accrue the routed QU to the QU pot. A paused pool simply
-        // accumulates it and distributes once its operating balance is topped up and it resumes.
+        // Pools run forever and are never deactivated, so routed QU always accrues to the QU pot.
         locals.cur = locals.meta.currencies.get(0); // slot 0 is always QU
         locals.rev = (uint64)input.amount;
         // 5% dividend fee -> pendingDivFeeQU (flushed 80/20 at END_EPOCH); 95% to the pot.
