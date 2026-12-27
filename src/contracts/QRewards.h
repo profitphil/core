@@ -38,7 +38,12 @@ constexpr uint32 QREWARDS_MAX_POOLS            = 1024;
 constexpr uint32 QREWARDS_MAX_ASSETS_PER_POOL  = 64;
 constexpr uint32 QREWARDS_MAX_DIV_CURRENCIES   = 4;          // QU + up to 3 assets per pool
 constexpr uint32 QREWARDS_MAX_BATCH            = 16;         // assets per registerAssets call
-constexpr uint32 QREWARDS_MAX_RECIP_BATCH      = 24;         // recipients per addRecipients call (MAX_INPUT_SIZE=1024)
+// FIX: 24 is not a power of 2. QPI::Array<T,N> requires N to be a power of 2 (qpi.h's
+// static_assert(L && !(L & (L-1)))), so addRecipients_input's Array<id,N>/Array<uint64,N>
+// fields failed to compile at N=24. 32 would exceed the documented MAX_INPUT_SIZE=1024
+// budget for addRecipients_input (12 + 40*32 = 1292 bytes), so 16 is the largest
+// power-of-2 batch size that still fits (12 + 40*16 = 652 bytes).
+constexpr uint32 QREWARDS_MAX_RECIP_BATCH      = 16;         // recipients per addRecipients call (MAX_INPUT_SIZE=1024)
 constexpr uint64 QREWARDS_MAX_RECIPIENTS       = 1048576;    // 2^20: shared recipient-list entries across ALL pools
                                                             // (~96MB of the 1GB state budget; ~209 pools at the per-pool cap)
 constexpr uint32 QREWARDS_MAX_LIST_PER_POOL    = 5000;      // hard cap on list-mode recipients per pool (< SNAPSHOT_CAP,
