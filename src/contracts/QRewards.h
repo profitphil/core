@@ -76,7 +76,7 @@ constexpr uint64 QREWARDS_REV_SHAREHOLDER_PERMILLE = 300;        // 30% QREWARDS
 constexpr uint64 QREWARDS_REV_DEV_PERMILLE         = 100;        // 10% dev wallet (plain transfer)
 constexpr uint64 QREWARDS_REV_QTREAT_PERMILLE      = 200;        // 20% QTREAT fund (QTREAT::DepositDividends)
 constexpr uint64 QREWARDS_REV_QPAYHUB_PERMILLE     = 180;        // 18% QPAYHUB (plain transfer to id(29))
-constexpr uint64 QREWARDS_REV_QDOGEBURN_PERMILLE   = 100;        // 10% buy & burn QDOGE on QSWAP (inline)
+constexpr uint64 QREWARDS_REV_QDOGEBURN_PERMILLE   = 100;        // 10% buy & burn QDOGE on QSWAP (pot carries over)
 constexpr uint64 QREWARDS_REV_QPAYBURN_PERMILLE    = 100;        // 10% buy & burn QPAY on QX (earmarked -> BuyAndBurnQpay)
 
 // Buy-&-burn asset identities (same tokens QPool uses).
@@ -246,6 +246,7 @@ public:
         // --- Six-way dividend-revenue split (matches QPool's revenue model) ---
         id devAddress;          // receives the 10% dev leg of the QU dividend-revenue split
         uint64 qpayBurnPot;     // QU earmarked for BuyAndBurnQpay (QX buy-&-burn of QPAY); not revenue
+        uint64 qdogeBuyPot;     // QU earmarked for the QDOGE buy-&-burn; carries across epochs until it clears the swap threshold
         uint64 qdogeUnburned;   // QDOGE bought on QSWAP awaiting burn (retried each split / BuyAndBurnQpay)
 
         // --- Streamed distribution (dormant unless distributionMode == QREWARDS_DIST_STREAMED) ---
@@ -421,17 +422,21 @@ protected:
     //   10% dev wallet (plain transfer)
     //   20% QTREAT fund (QTREAT::DepositDividends -- a plain transfer would not register)
     //   18% QPAYHUB (plain transfer to id(29))
-    //   10% buy & burn QDOGE on QSWAP (inline, atomic)
+    //   10% buy & burn QDOGE on QSWAP (earmarked to qdogeBuyPot, which carries across epochs;
+    //        the inline swap fires only once the pot clears the fee threshold)
     //   10% buy & burn QPAY on QX (earmarked to qpayBurnPot -- QX is an order book, so the buy
     //        is not atomic; it is executed by the separate BuyAndBurnQpay procedure)
-    //   remaining 2% + any rounding / failed-leg leftovers are burned.
-    // Every leg is guarded; a failed leg falls through to the burn, never lost or double-counted.
+    //   remaining 2% + any rounding is burned.
+    // The QDOGE and QPAY legs earmark their cut (QU kept in the contract balance) rather than
+    // burning it, so a small epoch builds the pots up instead of losing value. Every other leg is
+    // guarded and falls through to the burn only if it cannot execute, never lost or double-counted.
     struct DistributeRevenue_input { uint64 amount; };
     struct DistributeRevenue_output { };
     struct DistributeRevenue_locals
     {
         uint64 shCut; uint64 devCut; uint64 qtreatCut; uint64 qpayhubCut; uint64 qdogeCut; uint64 qpayCut;
         uint64 perShare; uint64 actualSh; uint64 distributed; uint64 burnCut; uint64 burnNow;
+        uint64 pot; uint64 balBefore; uint64 balAfter; uint64 spent; Entity ent;
         Asset qdogeAsset; sint64 qdHeldBefore; sint64 qdHeldAfter; uint64 qdBought; sint64 burnRem;
         QTREAT::DepositDividends_input qtIn; QTREAT::DepositDividends_output qtOut;
         QSWAP::QuoteExactQuInput_input qQuoteIn; QSWAP::QuoteExactQuInput_output qQuoteOut;
@@ -479,8 +484,15 @@ protected:
             locals.distributed += locals.qpayhubCut;
         }
 
-        // 10%: buy & burn QDOGE on QSWAP, inline. QSWAP keeps QREWARDS_QSWAP_SELL_FEE of the QU
-        // sent, so a cut under 10x that fee (QSWAP would keep over 10% of it) is left to the burn.
+        // 10%: QDOGE buy-&-burn on QSWAP. Earmark the cut to a pot that carries across epochs;
+        // a small epoch builds the pot up rather than burning its QDOGE share. The swap runs from
+        // the accumulated pot only once it clears 10x QSWAP's fixed sell fee (so the fee can't eat
+        // more than ~10% of the swap). Earmarked QU stays in the contract balance.
+        if (locals.qdogeCut > 0)
+        {
+            state.mut().qdogeBuyPot += locals.qdogeCut;
+            locals.distributed += locals.qdogeCut;
+        }
         locals.qdogeAsset.issuer = ID(
             _Q, _D, _O, _G, _E, _E, _E, _S,
             _K, _Y, _P, _A, _I, _C, _E, _C,
@@ -490,16 +502,19 @@ protected:
             _K, _H, _L, _E, _W, _G, _X, _X,
             _Z, _Q, _U, _G, _I, _G, _M, _B);
         locals.qdogeAsset.assetName = QREWARDS_QDOGE_ASSETNAME;
-        if (locals.qdogeCut >= 10 * (uint64)QREWARDS_QSWAP_SELL_FEE
+        locals.pot = state.get().qdogeBuyPot;
+        if (locals.pot >= 10 * (uint64)QREWARDS_QSWAP_SELL_FEE
             && qpi.isContractId(id(QSWAP_CONTRACT_INDEX, 0, 0, 0)))
         {
-            // Quote first: a dead pool can't silently eat the cut.
+            // Quote first: a dead pool can't silently eat the pot.
             locals.qQuoteIn.assetIssuer = locals.qdogeAsset.issuer;
             locals.qQuoteIn.assetName = locals.qdogeAsset.assetName;
-            locals.qQuoteIn.quAmountIn = (sint64)(locals.qdogeCut - (uint64)QREWARDS_QSWAP_SELL_FEE);
+            locals.qQuoteIn.quAmountIn = (sint64)(locals.pot - (uint64)QREWARDS_QSWAP_SELL_FEE);
             CALL_OTHER_CONTRACT_FUNCTION_E(QSWAP, QuoteExactQuInput, locals.qQuoteIn, locals.qQuoteOut, qQErr);
             if (qQErr == NoCallError && locals.qQuoteOut.assetAmountOut > 0)
             {
+                qpi.getEntity(SELF, locals.ent);
+                locals.balBefore = (uint64)(locals.ent.incomingAmount - locals.ent.outgoingAmount);
                 locals.qdHeldBefore = qpi.numberOfShares(locals.qdogeAsset,
                     AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
                 locals.qSwapIn.assetIssuer = locals.qdogeAsset.issuer;
@@ -507,18 +522,21 @@ protected:
                 // 5% slippage tolerance off the live quote.
                 locals.qSwapIn.assetAmountOutMin = (sint64)div((uint64)locals.qQuoteOut.assetAmountOut * 95ULL, 100ULL);
                 INVOKE_OTHER_CONTRACT_PROCEDURE_E(QSWAP, SwapExactQuForAsset,
-                    locals.qSwapIn, locals.qSwapOut, (sint64)locals.qdogeCut, qsErr);
+                    locals.qSwapIn, locals.qSwapOut, (sint64)locals.pot, qsErr);
                 if (qsErr == NoCallError)
                 {
                     locals.qdHeldAfter = qpi.numberOfShares(locals.qdogeAsset,
                         AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
                     locals.qdBought = (locals.qdHeldAfter > locals.qdHeldBefore)
                         ? (uint64)(locals.qdHeldAfter - locals.qdHeldBefore) : 0;
-                    if (locals.qdBought > 0)
-                    {
-                        state.mut().qdogeUnburned += locals.qdBought;
-                        locals.distributed += locals.qdogeCut; // QU spent (refund -> left in balance, burned below)
-                    }
+                    if (locals.qdBought > 0) state.mut().qdogeUnburned += locals.qdBought;
+                    // Reduce the pot by the QU actually consumed; a refused/refunded swap keeps the
+                    // pot intact so it retries next epoch.
+                    qpi.getEntity(SELF, locals.ent);
+                    locals.balAfter = (uint64)(locals.ent.incomingAmount - locals.ent.outgoingAmount);
+                    locals.spent = (locals.balBefore > locals.balAfter) ? (locals.balBefore - locals.balAfter) : 0;
+                    if (locals.spent > locals.pot) locals.spent = locals.pot;
+                    state.mut().qdogeBuyPot = locals.pot - locals.spent;
                 }
             }
         }
@@ -1819,7 +1837,7 @@ public:
     }
 
     struct getPlatform_input { };
-    struct getPlatform_output { id platformOwner; id qpayhubAddress; id qpayTokenDividendsAddress; id devAddress; uint64 createPoolFee; uint64 qpayBurnPot; uint64 qdogeUnburned; uint32 numPools; uint8 distributionMode; uint32 streamDelayTicks; uint32 streamBatchSize; uint8 cycleActive; };
+    struct getPlatform_output { id platformOwner; id qpayhubAddress; id qpayTokenDividendsAddress; id devAddress; uint64 createPoolFee; uint64 qpayBurnPot; uint64 qdogeBuyPot; uint64 qdogeUnburned; uint32 numPools; uint8 distributionMode; uint32 streamDelayTicks; uint32 streamBatchSize; uint8 cycleActive; };
     PUBLIC_FUNCTION(getPlatform)
     {
         output.platformOwner = state.get().platformOwner;
@@ -1828,6 +1846,7 @@ public:
         output.devAddress = state.get().devAddress;
         output.createPoolFee = state.get().createPoolFee;
         output.qpayBurnPot = state.get().qpayBurnPot;
+        output.qdogeBuyPot = state.get().qdogeBuyPot;
         output.qdogeUnburned = state.get().qdogeUnburned;
         output.numPools = state.get().numPools;
         output.distributionMode = state.get().distributionMode;
@@ -1957,6 +1976,7 @@ public:
         // BOZZATALHMJDPFHPLHSMAQDFJOXCLTTURQCGPMMNYDPIGJHSPMFYJAJE(MEED checksum).
         state.mut().devAddress = ID(_B, _O, _Z, _Z, _A, _T, _A, _L, _H, _M, _J, _D, _P, _F, _H, _P, _L, _H, _S, _M, _A, _Q, _D, _F, _J, _O, _X, _C, _L, _T, _T, _U, _R, _Q, _C, _G, _P, _M, _M, _N, _Y, _D, _P, _I, _G, _J, _H, _S, _P, _M, _F, _Y, _J, _A, _J, _E);
         state.mut().qpayBurnPot = 0;
+        state.mut().qdogeBuyPot = 0;
         state.mut().qdogeUnburned = 0;
 
         // Streamed distribution: dormant by default (END_EPOCH mode). Protocol owner flips it on.

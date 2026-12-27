@@ -34,6 +34,7 @@ public:
     uint64 poolDistributable(uint64 p, uint32 k) const { return poolMeta.get(p).currencies.get(k).distributable; }
     uint64 pendingDivFeeQUOf() const { return pendingDivFeeQU; }
     uint64 qpayBurnPotOf() const { return qpayBurnPot; }
+    uint64 qdogeBuyPotOf() const { return qdogeBuyPot; }
     uint64 qdogeUnburnedOf() const { return qdogeUnburned; }
     id devAddrOf() const { return devAddress; }
     id qpayTokenAddrOf() const { return qpayTokenDividendsAddress; }
@@ -537,8 +538,9 @@ TEST(ContractQRewards, TokenDividendDistributedAtEpoch)
 // Six-way split of the 1% QU dividend-fee revenue, flushed at END_EPOCH:
 //   30% shareholders / 10% dev / 20% QTREAT / 18% QPAYHUB / 10% QDOGE buy-burn / 10% QPAY buy-burn,
 //   with the remaining 2% (plus any leg that can't execute) burned.
-// In the test harness QSWAP has no QDOGE liquidity, so the QDOGE leg falls through to the burn;
-// the QPAY leg is always earmarked to qpayBurnPot (the QX buy runs separately via BuyAndBurnQpay).
+// The QDOGE and QPAY legs are earmarked to carry-over pots (qdogeBuyPot / qpayBurnPot): the QDOGE
+// swap runs inline only once its pot clears the threshold, and the QX QPAY buy runs separately via
+// BuyAndBurnQpay. Below the threshold nothing is burned -- the pots accumulate for a later epoch.
 TEST(ContractQRewards, QuDividendRevenueSixWaySplit)
 {
     ContractTestingQRewards t;
@@ -565,7 +567,8 @@ TEST(ContractQRewards, QuDividendRevenueSixWaySplit)
 
     // Deposit 67,600,000 QU -> 1% fee = 676,000 accrues to pendingDivFeeQU.
     // Split of 676,000: sh=202,800 (perShare 300 x 676) / dev=67,600 / QTREAT=135,200 /
-    // QPAYHUB=121,680 / QDOGE=67,600 (burned: no liquidity) / QPAY=67,600 (earmarked) / burn=13,520.
+    // QPAYHUB=121,680 / QDOGE=67,600 (-> qdogeBuyPot, below swap threshold) /
+    // QPAY=67,600 (-> qpayBurnPot) / burn=13,520 (just the 2% remainder).
     t.depositQU(QR_FUND, pool, 67600000ULL);
     EXPECT_EQ(t.getState()->pendingDivFeeQUOf(), 676000u);
 
@@ -575,6 +578,7 @@ TEST(ContractQRewards, QuDividendRevenueSixWaySplit)
     EXPECT_EQ(getBalance(dev) - devBefore, 67600LL);         // 10% dev wallet
     EXPECT_EQ(getBalance(qtreat) - qtreatBefore, 135200LL);  // 20% QTREAT (DepositDividends)
     EXPECT_EQ(getBalance(hub) - hubBefore, 121680LL);        // 18% QPAYHUB
+    EXPECT_EQ(t.getState()->qdogeBuyPotOf(), 67600u);        // 10% QDOGE earmarked (carries over, not burned)
     EXPECT_EQ(t.getState()->qpayBurnPotOf(), 67600u);        // 10% QPAY earmarked for buy-burn
 }
 
@@ -593,6 +597,32 @@ TEST(ContractQRewards, BuyAndBurnQpayNoLiquidityIsSafe)
     EXPECT_EQ(out.burned, 0u);
     EXPECT_EQ(out.potLeft, 0u);
     EXPECT_EQ(getBalance(QR_ADMIN) - before, 0LL); // reward fully refunded (no fee taken)
+}
+
+// The QDOGE leg never burns just because an epoch is small: the 10% cut accumulates in
+// qdogeBuyPot across epochs until it clears the swap threshold (no QSWAP call, no burn, below it).
+TEST(ContractQRewards, QdogeBuyPotCarriesOverSmallEpochs)
+{
+    ContractTestingQRewards t;
+    increaseEnergy(QR_ADMIN, 10000000000ULL);
+    increaseEnergy(QR_ALICE, 5000000000ULL);
+    increaseEnergy(QR_FUND, 500000000000ULL);
+
+    uint64 pool = t.createPool(QR_ADMIN, 0, QREWARDS_DEFAULT_CREATE_FEE);
+    t.issueAsset(QR_ALICE, QR_TOKEN, 50000000LL);
+    t.registerAsset(QR_ADMIN, pool, QR_TOKEN, QR_ALICE, 1000000ULL, 10000, 0);
+
+    // Epoch 1: fee 676,000 -> QDOGE cut 67,600 (< 1,000,000 threshold) earmarked, not burned.
+    t.depositQU(QR_FUND, pool, 67600000ULL);
+    t.endEpoch();
+    EXPECT_EQ(t.getState()->qdogeBuyPotOf(), 67600u);
+    EXPECT_EQ(t.getState()->qdogeUnburnedOf(), 0u); // still below threshold: no swap
+
+    // Epoch 2: another 67,600 carries onto the pot -> 135,200, still nothing burned or swapped.
+    t.depositQU(QR_FUND, pool, 67600000ULL);
+    t.endEpoch();
+    EXPECT_EQ(t.getState()->qdogeBuyPotOf(), 135200u);
+    EXPECT_EQ(t.getState()->qdogeUnburnedOf(), 0u);
 }
 
 // Token dividend fee: 20% -> QREWARDS shareholders (paid in the token), 80% -> QPAY wallet.
