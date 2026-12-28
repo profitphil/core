@@ -64,6 +64,10 @@ constexpr uint32 QREWARDS_MAX_WEIGHT_BPS       = 1000000;        // cap weight a
 constexpr uint64 QREWARDS_MAX_LIST_WEIGHT      = 1000000000000ULL; // 1e12: per-recipient list weight cap
                                                                    // (keeps pot*weight well within uint128; ample for any pro-rata scheme)
 constexpr uint64 QREWARDS_DEFAULT_CREATE_FEE   = 5000000ULL;     // 5M QU to create a pool; protocol-owner tunable
+// Pinned to today's default: the platform owner can only ever LOWER createPoolFee from here,
+// never raise it past the deployed default (closes off both a free-pool-creation-spam path and
+// a brick-pool-creation-forever path).
+constexpr uint64 QREWARDS_MAX_CREATE_POOL_FEE  = QREWARDS_DEFAULT_CREATE_FEE;
 // Stale-pool lifecycle: a pool with no activity (deposit or payout) for QREWARDS_STALE_EPOCHS
 // epochs is flagged stale; if it stays inactive QREWARDS_DELETE_AFTER_STALE more epochs it is
 // deleted (tombstoned, active=0) and any remaining funds are refunded to its admin.
@@ -82,13 +86,12 @@ constexpr uint64 QREWARDS_REV_DEV_PERMILLE         = 100;        // 10% dev wall
 constexpr uint64 QREWARDS_REV_QTREAT_PERMILLE      = 200;        // 20% QTREAT fund (QTREAT::DepositDividends)
 constexpr uint64 QREWARDS_REV_QPAYHUB_PERMILLE     = 180;        // 18% QPAYHUB (plain transfer to id(29))
 constexpr uint64 QREWARDS_REV_QDOGEBURN_PERMILLE   = 100;        // 10% buy & burn QDOGE on QSWAP (pot carries over)
-constexpr uint64 QREWARDS_REV_QPAYBURN_PERMILLE    = 100;        // 10% buy & burn QPAY on QX (earmarked -> BuyAndBurnQpay)
+constexpr uint64 QREWARDS_REV_QPAYBURN_PERMILLE    = 100;        // 10% buy & burn QPAY on QSWAP (earmarked -> BuyAndBurnQpay)
 
 // Buy-&-burn asset identities (same tokens QPool uses).
 constexpr uint64 QREWARDS_QDOGE_ASSETNAME      = 297549120593ULL;  // "QDOGE"
 constexpr uint64 QREWARDS_QPAY_ASSETNAME       = 1497452625ULL;    // "QPAY"
 constexpr sint64 QREWARDS_QSWAP_SELL_FEE       = 100000;           // QSWAP_ADDITIONAL_FEE kept per swap
-constexpr sint64 QREWARDS_QPAY_MAX_PRICE       = 10000;            // max QU/share bid when buying QPAY on QX
 constexpr uint64 QREWARDS_MAX_EXCLUSIONS       = 65536;         // (poolId,address) exclusions, shared
 constexpr uint64 QREWARDS_CONTRACT_ASSET_NAME  = 19230739006837329ULL; // packed "QREWARD" (contract shares, issuer NULL_ID)
 
@@ -250,7 +253,7 @@ public:
         uint64 createPoolFee;
         // --- Six-way dividend-revenue split (matches QPool's revenue model) ---
         id devAddress;          // receives the 10% dev leg of the QU dividend-revenue split
-        uint64 qpayBurnPot;     // QU earmarked for BuyAndBurnQpay (QX buy-&-burn of QPAY); not revenue
+        uint64 qpayBurnPot;     // QU earmarked for BuyAndBurnQpay (QSWAP buy-&-burn of QPAY); not revenue
         uint64 qdogeBuyPot;     // QU earmarked for the QDOGE buy-&-burn; carries across epochs until it clears the swap threshold
         uint64 qdogeUnburned;   // QDOGE bought on QSWAP awaiting burn (retried each split / BuyAndBurnQpay)
 
@@ -429,8 +432,10 @@ protected:
     //   18% QPAYHUB (plain transfer to id(29))
     //   10% buy & burn QDOGE on QSWAP (earmarked to qdogeBuyPot, which carries across epochs;
     //        the inline swap fires only once the pot clears the fee threshold)
-    //   10% buy & burn QPAY on QX (earmarked to qpayBurnPot -- QX is an order book, so the buy
-    //        is not atomic; it is executed by the separate BuyAndBurnQpay procedure)
+    //   10% buy & burn QPAY on QSWAP (earmarked to qpayBurnPot, same carry-over/threshold
+    //        mechanics as QDOGE; executed by the separate, callable-by-anyone BuyAndBurnQpay
+    //        procedure instead of inline here, so a thin pool can be retried on demand at any
+    //        time, not just once at END_EPOCH)
     //   remaining 2% + any rounding is burned.
     // The QDOGE and QPAY legs earmark their cut (QU kept in the contract balance) rather than
     // burning it, so a small epoch builds the pots up instead of losing value. Every other leg is
@@ -566,7 +571,7 @@ protected:
             }
         }
 
-        // 10%: QPAY -- earmark to the buy-&-burn pot (executed by BuyAndBurnQpay; QX is async).
+        // 10%: QPAY -- earmark to the buy-&-burn pot (executed on demand by BuyAndBurnQpay).
         if (locals.qpayCut > 0)
         {
             state.mut().qpayBurnPot += locals.qpayCut;
@@ -579,22 +584,23 @@ protected:
     }
 
     // BuyAndBurnQpay: spend the earmarked qpayBurnPot (the 10% QPAY leg of the revenue split)
-    // buying QPAY on QX and burning it. QX is an order book (not an atomic swap like QSWAP), so
-    // this runs on demand, callable by anyone -- it takes no fee (any reward is refunded). It
-    // places a bid at QREWARDS_QPAY_MAX_PRICE, which crosses any resting ask at or below that
-    // price; the unfilled remainder is cancelled to reclaim its escrowed QU, so only the QU that
-    // actually filled leaves the pot. QX manages the bought shares, so management is taken before
-    // they are sent to NULL_ID (the burn). Leftover QPAY from a prior partial run is burned too.
+    // buying QPAY on QSWAP and burning it -- same atomic-swap mechanics as the QDOGE leg in
+    // DistributeRevenue (quote first so a dead/thin pool can't silently eat the pot, swap with a
+    // 5% slippage tolerance, then reduce the pot by only the QU actually consumed). Kept as its
+    // own on-demand, callable-by-anyone procedure (no fee; any reward is refunded) rather than
+    // inlined into the six-way split, so a thin pool can be retried at any time, not just once at
+    // END_EPOCH. QSWAP manages the bought shares, so management is taken before they are sent to
+    // NULL_ID (the burn). QPAY left from a prior partial run is burned too.
     struct BuyAndBurnQpay_input { };
     struct BuyAndBurnQpay_output { uint32 returnCode; uint64 spent; uint64 bought; uint64 burned; uint64 potLeft; };
     struct BuyAndBurnQpay_locals
     {
-        uint64 pot; sint64 shares; uint64 balBefore; uint64 balAfter; uint64 spent;
+        uint64 pot; uint64 balBefore; uint64 balAfter; uint64 spent;
         Asset qpayAsset; sint64 heldBefore; sint64 heldAfter; uint64 bought; sint64 burnRem;
         Entity ent;
-        QX::AddToBidOrder_input bidIn; QX::AddToBidOrder_output bidOut;
-        QX::RemoveFromBidOrder_input remIn; QX::RemoveFromBidOrder_output remOut;
-        QX::TransferShareManagementRights_input mgIn; QX::TransferShareManagementRights_output mgOut;
+        QSWAP::QuoteExactQuInput_input qQuoteIn; QSWAP::QuoteExactQuInput_output qQuoteOut;
+        QSWAP::SwapExactQuForAsset_input qSwapIn; QSWAP::SwapExactQuForAsset_output qSwapOut;
+        QSWAP::TransferShareManagementRights_input mgIn; QSWAP::TransferShareManagementRights_output mgOut;
     };
     PUBLIC_PROCEDURE_WITH_LOCALS(BuyAndBurnQpay)
     {
@@ -612,58 +618,57 @@ protected:
             _C, _Y, _C, _U, _Z, _O, _H, _C);
         locals.qpayAsset.assetName = QREWARDS_QPAY_ASSETNAME;
 
+        // Same threshold as QDOGE: below 10x QSWAP's fixed sell fee, the fee alone would eat more
+        // than ~10% of the swap, so leave the pot to carry over rather than swap a dust amount.
         locals.pot = state.get().qpayBurnPot;
-        if (locals.pot >= (uint64)QREWARDS_QPAY_MAX_PRICE && qpi.isContractId(id(QX_CONTRACT_INDEX, 0, 0, 0)))
+        if (locals.pot >= 10 * (uint64)QREWARDS_QSWAP_SELL_FEE && qpi.isContractId(id(QSWAP_CONTRACT_INDEX, 0, 0, 0)))
         {
-            locals.shares = (sint64)div(locals.pot, (uint64)QREWARDS_QPAY_MAX_PRICE);
-            qpi.getEntity(SELF, locals.ent);
-            locals.balBefore = (uint64)(locals.ent.incomingAmount - locals.ent.outgoingAmount);
-            locals.heldBefore = qpi.numberOfShares(locals.qpayAsset,
-                AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
-
-            // Bid at the ceiling price; QX fills against asks <= price, rests the remainder.
-            locals.bidIn.issuer = locals.qpayAsset.issuer;
-            locals.bidIn.assetName = locals.qpayAsset.assetName;
-            locals.bidIn.price = QREWARDS_QPAY_MAX_PRICE;
-            locals.bidIn.numberOfShares = locals.shares;
-            INVOKE_OTHER_CONTRACT_PROCEDURE_E(QX, AddToBidOrder,
-                locals.bidIn, locals.bidOut, locals.shares * QREWARDS_QPAY_MAX_PRICE, bidErr);
-
-            locals.heldAfter = qpi.numberOfShares(locals.qpayAsset,
-                AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
-            locals.bought = (locals.heldAfter > locals.heldBefore)
-                ? (uint64)(locals.heldAfter - locals.heldBefore) : 0;
-
-            // Cancel the unfilled resting remainder to reclaim its escrowed QU.
-            if (bidErr == NoCallError && (uint64)locals.shares > locals.bought)
+            // Quote first: a dead pool can't silently eat the pot.
+            locals.qQuoteIn.assetIssuer = locals.qpayAsset.issuer;
+            locals.qQuoteIn.assetName = locals.qpayAsset.assetName;
+            locals.qQuoteIn.quAmountIn = (sint64)(locals.pot - (uint64)QREWARDS_QSWAP_SELL_FEE);
+            CALL_OTHER_CONTRACT_FUNCTION_E(QSWAP, QuoteExactQuInput, locals.qQuoteIn, locals.qQuoteOut, qQErr);
+            if (qQErr == NoCallError && locals.qQuoteOut.assetAmountOut > 0)
             {
-                locals.remIn.issuer = locals.qpayAsset.issuer;
-                locals.remIn.assetName = locals.qpayAsset.assetName;
-                locals.remIn.price = QREWARDS_QPAY_MAX_PRICE;
-                locals.remIn.numberOfShares = (sint64)((uint64)locals.shares - locals.bought);
-                INVOKE_OTHER_CONTRACT_PROCEDURE_E(QX, RemoveFromBidOrder,
-                    locals.remIn, locals.remOut, 0, remErr);
+                qpi.getEntity(SELF, locals.ent);
+                locals.balBefore = (uint64)(locals.ent.incomingAmount - locals.ent.outgoingAmount);
+                locals.heldBefore = qpi.numberOfShares(locals.qpayAsset,
+                    AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
+                locals.qSwapIn.assetIssuer = locals.qpayAsset.issuer;
+                locals.qSwapIn.assetName = locals.qpayAsset.assetName;
+                // 5% slippage tolerance off the live quote.
+                locals.qSwapIn.assetAmountOutMin = (sint64)div((uint64)locals.qQuoteOut.assetAmountOut * 95ULL, 100ULL);
+                INVOKE_OTHER_CONTRACT_PROCEDURE_E(QSWAP, SwapExactQuForAsset,
+                    locals.qSwapIn, locals.qSwapOut, (sint64)locals.pot, qsErr);
+                if (qsErr == NoCallError)
+                {
+                    locals.heldAfter = qpi.numberOfShares(locals.qpayAsset,
+                        AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
+                    locals.bought = (locals.heldAfter > locals.heldBefore)
+                        ? (uint64)(locals.heldAfter - locals.heldBefore) : 0;
+                    // Reduce the pot by the QU actually consumed; a refused/refunded swap leaves
+                    // the pot intact so it retries next call.
+                    qpi.getEntity(SELF, locals.ent);
+                    locals.balAfter = (uint64)(locals.ent.incomingAmount - locals.ent.outgoingAmount);
+                    locals.spent = (locals.balBefore > locals.balAfter) ? (locals.balBefore - locals.balAfter) : 0;
+                    if (locals.spent > locals.pot) locals.spent = locals.pot;
+                    state.mut().qpayBurnPot = locals.pot - locals.spent;
+                    output.spent = locals.spent;
+                    output.bought = locals.bought;
+                }
             }
-
-            qpi.getEntity(SELF, locals.ent);
-            locals.balAfter = (uint64)(locals.ent.incomingAmount - locals.ent.outgoingAmount);
-            locals.spent = (locals.balBefore > locals.balAfter) ? (locals.balBefore - locals.balAfter) : 0;
-            if (locals.spent > locals.pot) locals.spent = locals.pot;
-            state.mut().qpayBurnPot = locals.pot - locals.spent;
-            output.spent = locals.spent;
-            output.bought = locals.bought;
         }
 
-        // Burn QPAY held (bought now, or left from a prior partial run). QX manages traded shares,
-        // so take management of what SELF holds, then send it to NULL_ID.
+        // Burn QPAY held (bought now, or left from a prior partial run). QSWAP manages traded
+        // shares, so take management of what SELF holds, then send it to NULL_ID.
         locals.heldAfter = qpi.numberOfShares(locals.qpayAsset,
             AssetOwnershipSelect::byOwner(SELF), AssetPossessionSelect::byPossessor(SELF));
-        if (locals.heldAfter > 0 && qpi.isContractId(id(QX_CONTRACT_INDEX, 0, 0, 0)))
+        if (locals.heldAfter > 0 && qpi.isContractId(id(QSWAP_CONTRACT_INDEX, 0, 0, 0)))
         {
             locals.mgIn.asset = locals.qpayAsset;
             locals.mgIn.numberOfShares = locals.heldAfter;
             locals.mgIn.newManagingContractIndex = (uint32)SELF_INDEX;
-            INVOKE_OTHER_CONTRACT_PROCEDURE_E(QX, TransferShareManagementRights,
+            INVOKE_OTHER_CONTRACT_PROCEDURE_E(QSWAP, TransferShareManagementRights,
                 locals.mgIn, locals.mgOut, 0, mgErr);
             if (mgErr == NoCallError && locals.mgOut.transferredNumberOfShares > 0)
             {
@@ -1012,8 +1017,10 @@ protected:
 
             // PAYING
             locals.meta = state.get().poolMeta.get(state.get().streamPoolCursor);
-            // Defensive: skip an unused slot (pools run forever and are never deactivated, so this
-            // is normally always true for 0..numPools-1).
+            // A pool can go inactive mid-cycle if END_EPOCH's stale-pool sweep tombstones it (idle
+            // >= QREWARDS_STALE_EPOCHS + QREWARDS_DELETE_AFTER_STALE epochs) between this pool's
+            // freeze and its payout ticks; skip it rather than pay from a pot the sweep already
+            // refunded to the admin and zeroed.
             if (!locals.meta.active)
             {
                 state.mut().streamPoolCursor = state.get().streamPoolCursor + 1;
@@ -1143,6 +1150,7 @@ public:
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         if (input.poolId >= state.get().numPools) { output.returnCode = QREWARDS_POOL_NOT_FOUND; return; }
         locals.meta = state.get().poolMeta.get(input.poolId);
+        if (!locals.meta.active) { output.returnCode = QREWARDS_POOL_INACTIVE; return; }
         if (qpi.invocator() != locals.meta.admin) { output.returnCode = QREWARDS_NOT_ADMIN; return; }
         if (locals.meta.numCurrencies >= QREWARDS_MAX_DIV_CURRENCIES) { output.returnCode = QREWARDS_CURRENCIES_FULL; return; }
         if (input.assetName == 0 || !qpi.isAssetIssued(input.issuer, input.assetName))
@@ -1163,7 +1171,7 @@ public:
 
     struct registerAsset_input { uint64 poolId; uint64 assetName; id issuer; uint64 unit; uint32 weightBps; uint8 kind; };
     struct registerAsset_output { sint32 returnCode; uint32 index; };
-    struct registerAsset_locals { PoolMeta meta; AssetRule rule; QRewardsLogger log; };
+    struct registerAsset_locals { PoolMeta meta; AssetRule rule; AssetRule existing; uint64 base; uint32 i; QRewardsLogger log; };
     PUBLIC_PROCEDURE_WITH_LOCALS(registerAsset)
     {
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
@@ -1175,6 +1183,16 @@ public:
         { output.returnCode = QREWARDS_INVALID_PARAM; return; }
         if (locals.meta.numAssets >= QREWARDS_MAX_ASSETS_PER_POOL) { output.returnCode = QREWARDS_REGISTRY_FULL; return; }
         if (!qpi.isAssetIssued(input.issuer, input.assetName)) { output.returnCode = QREWARDS_ASSET_NOT_ISSUED; return; }
+        // Reject a duplicate (assetName, issuer): registering the same asset twice would double
+        // that asset's holders' weight relative to the pool's other assets (mirrors registerNFT's
+        // duplicate-id guard).
+        locals.base = input.poolId * (uint64)QREWARDS_MAX_ASSETS_PER_POOL;
+        for (locals.i = 0; locals.i < locals.meta.numAssets; locals.i++)
+        {
+            locals.existing = state.get().registry.get(locals.base + locals.i);
+            if (locals.existing.assetName == input.assetName && locals.existing.issuer == input.issuer)
+            { output.returnCode = QREWARDS_INVALID_PARAM; return; } // already registered
+        }
 
         locals.rule.assetName = input.assetName;
         locals.rule.issuer = input.issuer;
@@ -1276,6 +1294,7 @@ public:
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         if (input.poolId >= state.get().numPools) { output.returnCode = QREWARDS_POOL_NOT_FOUND; return; }
         locals.meta = state.get().poolMeta.get(input.poolId);
+        if (!locals.meta.active) { output.returnCode = QREWARDS_POOL_INACTIVE; return; }
         if (qpi.invocator() != locals.meta.admin) { output.returnCode = QREWARDS_NOT_ADMIN; return; }
         if (input.index >= locals.meta.numNfts) { output.returnCode = QREWARDS_INVALID_INDEX; return; }
         if (input.weightPoints == 0) { output.returnCode = QREWARDS_INVALID_PARAM; return; }
@@ -1295,6 +1314,7 @@ public:
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         if (input.poolId >= state.get().numPools) { output.returnCode = QREWARDS_POOL_NOT_FOUND; return; }
         locals.meta = state.get().poolMeta.get(input.poolId);
+        if (!locals.meta.active) { output.returnCode = QREWARDS_POOL_INACTIVE; return; }
         if (qpi.invocator() != locals.meta.admin) { output.returnCode = QREWARDS_NOT_ADMIN; return; }
         if (input.index >= locals.meta.numNfts) { output.returnCode = QREWARDS_INVALID_INDEX; return; }
         locals.base = input.poolId * (uint64)QREWARDS_MAX_NFT_PER_POOL;
@@ -1315,6 +1335,7 @@ public:
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         if (input.poolId >= state.get().numPools) { output.returnCode = QREWARDS_POOL_NOT_FOUND; return; }
         locals.meta = state.get().poolMeta.get(input.poolId);
+        if (!locals.meta.active) { output.returnCode = QREWARDS_POOL_INACTIVE; return; }
         if (qpi.invocator() != locals.meta.admin) { output.returnCode = QREWARDS_NOT_ADMIN; return; }
         if (input.index >= locals.meta.numAssets) { output.returnCode = QREWARDS_INVALID_INDEX; return; }
         if (input.unit == 0 || input.weightBps == 0 || input.weightBps > QREWARDS_MAX_WEIGHT_BPS)
@@ -1336,6 +1357,7 @@ public:
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         if (input.poolId >= state.get().numPools) { output.returnCode = QREWARDS_POOL_NOT_FOUND; return; }
         locals.meta = state.get().poolMeta.get(input.poolId);
+        if (!locals.meta.active) { output.returnCode = QREWARDS_POOL_INACTIVE; return; }
         if (qpi.invocator() != locals.meta.admin) { output.returnCode = QREWARDS_NOT_ADMIN; return; }
         if (input.index >= locals.meta.numAssets) { output.returnCode = QREWARDS_INVALID_INDEX; return; }
         if (input.weightBps == 0 || input.weightBps > QREWARDS_MAX_WEIGHT_BPS) { output.returnCode = QREWARDS_INVALID_PARAM; return; }
@@ -1353,6 +1375,7 @@ public:
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         if (input.poolId >= state.get().numPools) { output.returnCode = QREWARDS_POOL_NOT_FOUND; return; }
         locals.meta = state.get().poolMeta.get(input.poolId);
+        if (!locals.meta.active) { output.returnCode = QREWARDS_POOL_INACTIVE; return; }
         if (qpi.invocator() != locals.meta.admin) { output.returnCode = QREWARDS_NOT_ADMIN; return; }
         locals.meta.admin = input.newAdmin;
         state.mut().poolMeta.set(input.poolId, locals.meta);
@@ -1369,6 +1392,7 @@ public:
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         if (input.poolId >= state.get().numPools) { output.returnCode = QREWARDS_POOL_NOT_FOUND; return; }
         locals.meta = state.get().poolMeta.get(input.poolId);
+        if (!locals.meta.active) { output.returnCode = QREWARDS_POOL_INACTIVE; return; }
         if (qpi.invocator() != locals.meta.admin) { output.returnCode = QREWARDS_NOT_ADMIN; return; }
         setMemory(locals.proto, 0);
         locals.proto.poolId = input.poolId;
@@ -1394,6 +1418,7 @@ public:
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         if (input.poolId >= state.get().numPools) { output.returnCode = QREWARDS_POOL_NOT_FOUND; return; }
         locals.meta = state.get().poolMeta.get(input.poolId);
+        if (!locals.meta.active) { output.returnCode = QREWARDS_POOL_INACTIVE; return; }
         if (qpi.invocator() != locals.meta.admin) { output.returnCode = QREWARDS_NOT_ADMIN; return; }
         locals.meta.targetMode = (input.mode == QREWARDS_TARGET_LIST) ? QREWARDS_TARGET_LIST : QREWARDS_TARGET_HOLDINGS;
         state.mut().poolMeta.set(input.poolId, locals.meta);
@@ -1423,6 +1448,7 @@ public:
         output.rejected = 0;
         if (input.poolId >= state.get().numPools) { output.returnCode = QREWARDS_POOL_NOT_FOUND; return; }
         locals.meta = state.get().poolMeta.get(input.poolId);
+        if (!locals.meta.active) { output.returnCode = QREWARDS_POOL_INACTIVE; return; }
         if (qpi.invocator() != locals.meta.admin) { output.returnCode = QREWARDS_NOT_ADMIN; return; }
         locals.n = (input.count > QREWARDS_MAX_RECIP_BATCH) ? QREWARDS_MAX_RECIP_BATCH : input.count;
         for (locals.i = 0; locals.i < locals.n; locals.i++)
@@ -1485,6 +1511,7 @@ public:
         output.removed = 0;
         if (input.poolId >= state.get().numPools) { output.returnCode = QREWARDS_POOL_NOT_FOUND; return; }
         locals.meta = state.get().poolMeta.get(input.poolId);
+        if (!locals.meta.active) { output.returnCode = QREWARDS_POOL_INACTIVE; return; }
         if (qpi.invocator() != locals.meta.admin) { output.returnCode = QREWARDS_NOT_ADMIN; return; }
         for (locals.idx = state.get().recipients.nextElementIndex(NULL_INDEX);
              locals.idx != NULL_INDEX;
@@ -1613,6 +1640,7 @@ public:
     {
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         if (qpi.invocator() != state.get().platformOwner) { output.returnCode = QREWARDS_NOT_PLATFORM_OWNER; return; }
+        if (input.createPoolFee > QREWARDS_MAX_CREATE_POOL_FEE) { output.returnCode = QREWARDS_INVALID_PARAM; return; }
         state.mut().createPoolFee = input.createPoolFee;
         output.returnCode = QREWARDS_SUCCESS;
     }
@@ -2023,9 +2051,10 @@ public:
     };
     END_EPOCH_WITH_LOCALS()
     {
-        // Pools run forever: there is no per-epoch operating fee, so no pool is ever paused or
-        // deactivated here. END_EPOCH only flushes the dividend fee and (in END_EPOCH mode)
-        // distributes the pots.
+        // There is no per-epoch operating fee, so a pool is never paused for non-payment -- the
+        // only way a pool goes inactive here is the stale-pool sweep (step 3 below) tombstoning
+        // one that has seen no deposit or payout for QREWARDS_STALE_EPOCHS + QREWARDS_DELETE_AFTER_STALE
+        // epochs. END_EPOCH also flushes the dividend fee and (in END_EPOCH mode) distributes the pots.
 
         // 1) Flush the accrued 1% QU dividend fee through the six-way revenue split
         //    (shareholders / dev / QTREAT / QPAYHUB / QDOGE buy-burn / QPAY buy-burn / burn).
@@ -2058,6 +2087,13 @@ public:
         {
             locals.meta = state.get().poolMeta.get(locals.i);
             if (!locals.meta.active) continue;
+            // Don't sweep the pool a streamed cycle is currently sitting on: its snapshot may have
+            // just been frozen (pot rolled into distributable) with no payout yet this epoch, which
+            // would otherwise look idle for one tick even though holders are about to be paid from
+            // it. Deferring one epoch is harmless -- the cycle still advances past it on later
+            // ticks regardless, and a real payout immediately resets lastActivityEpoch anyway.
+            if (state.get().distributionMode == QREWARDS_DIST_STREAMED && state.get().cycleActive
+                && state.get().streamPoolCursor == locals.i) continue;
             locals.idle = (uint32)qpi.epoch() - (uint32)locals.meta.lastActivityEpoch;
             if (locals.idle < (uint32)(QREWARDS_STALE_EPOCHS + QREWARDS_DELETE_AFTER_STALE)) continue;
             for (locals.k = 0; locals.k < locals.meta.numCurrencies; locals.k++)
